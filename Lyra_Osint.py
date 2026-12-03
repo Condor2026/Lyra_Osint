@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
-# LYRA PRO v3 - OSINT PASIVO DE FUENTES PÚBLICAS
-# By: @Condor2026
+# LYRA PRO v3.1 - OSINT PASIVO DE FUENTES PÚBLICAS
+# By: Condor2026
 # ----------------------------------------------------------
 # Solo consulta información pública (DNS, RDAP, logs de
 # transparencia de certificados, perfiles públicos, etc.).
@@ -11,22 +11,26 @@
 # Dependencias:  pip install requests dnspython phonenumbers
 # Uso:
 #   python lyra_pro.py                      -> menú interactivo
-#   python lyra_pro.py email  a@b.com [--pivot]
+#   python lyra_pro.py email  a@b.com [--pivot] [--breaches]
 #   python lyra_pro.py phone  +34612345678  [--region ES]
 #   python lyra_pro.py domain ejemplo.com   [--fast]
 #   python lyra_pro.py ip     8.8.8.8
 #   python lyra_pro.py user   alguien [--engine lyra|maigret|sherlock|all]
 #   python lyra_pro.py auto   <objetivo>
 #   python lyra_pro.py dorks  <objetivo>
+#   python lyra_pro.py variants "Nombre Apellido" [--plain]
+#   python lyra_pro.py doctor | history | menu
 #   python lyra_pro.py install [maigret|sherlock|all]
 #   python lyra_pro.py cache clear
-# Opciones comunes: --json  -o ARCHIVO  -f LISTA.txt  --no-color  --no-log
+# Opciones comunes: --json  -o informe.html|.md|.json|.txt  -f LISTA.txt  --no-color  --no-log
+# Claves opcionales (variables de entorno, nunca por argumento): HIBP_API_KEY, SHODAN_API_KEY
 # ==========================================================
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
 import hashlib
+import html as html_lib
 import ipaddress
 import json
 import os
@@ -40,9 +44,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import venv
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
@@ -68,7 +73,7 @@ try:
 except ImportError:
     HAS_PHONE = False
 
-__version__ = "3.0"
+__version__ = "3.1"
 
 # ==========================================================
 # CONFIGURACIÓN Y RUTAS (en ~/.lyra, no en el directorio actual)
@@ -196,11 +201,14 @@ class Resp:
     error: str = ""      # '', 'dns', 'timeout', 'other'
 
 
-def http_get(url: str, timeout: Tuple[int, int] = (5, 12), max_bytes: int = 250_000) -> Resp:
+def http_get(url: str, timeout: Tuple[int, int] = (5, 12), max_bytes: int = 250_000,
+             headers: Optional[Dict[str, str]] = None) -> Resp:
     """GET con límite de tamaño y de redirecciones. Nunca lanza excepciones."""
     s = requests.Session()
     s.max_redirects = 5
     s.headers.update(HEADERS)
+    if headers:
+        s.headers.update(headers)
     try:
         with s.get(url, timeout=timeout, allow_redirects=True, stream=True) as r:
             buf = b""
@@ -304,6 +312,49 @@ def detect_type(target: str) -> str:
 
 
 # ==========================================================
+# UTILIDADES COMUNES DE ANÁLISIS
+# ==========================================================
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9
+    ZoneInfo = None  # type: ignore
+
+
+def local_time(tzname: str) -> Optional[str]:
+    if not ZoneInfo or not tzname or tzname.startswith("Etc/"):
+        return None
+    try:
+        return datetime.now(ZoneInfo(tzname)).strftime("%H:%M (%a %d %b)")
+    except Exception:
+        return None
+
+
+def parse_date(s: Any) -> Optional[datetime]:
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def days_since(s: Any) -> Optional[int]:
+    d = parse_date(s)
+    return (datetime.now(timezone.utc) - d).days if d else None
+
+
+def days_until(s: Any) -> Optional[int]:
+    d = parse_date(s)
+    return (d - datetime.now(timezone.utc)).days if d else None
+
+
+def obs(level: str, text: str) -> Dict[str, str]:
+    """level: bad | warn | info | ok"""
+    return {"level": level, "text": text}
+
+
+# ==========================================================
 # EMAIL
 # ==========================================================
 DISPOSABLE = {
@@ -312,6 +363,11 @@ DISPOSABLE = {
     "yopmail.fr", "getnada.com", "fakeinbox.com", "maildrop.cc", "trashmail.com", "dispostable.com",
     "mailnesia.com", "mintemail.com", "moakt.com", "tempail.com", "emailondeck.com", "spamgourmet.com",
     "burnermail.io", "discard.email", "mohmal.com", "tmpmail.org", "tempinbox.com", "ghostmail.com",
+}
+FREE_PROVIDERS = {
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "hotmail.es", "live.com", "msn.com",
+    "yahoo.com", "yahoo.es", "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.com", "gmx.net",
+    "aol.com", "mail.com", "zoho.com", "yandex.com", "yandex.ru", "tutanota.com", "tuta.com",
 }
 ROLE_ACCOUNTS = {"admin", "administrator", "info", "contact", "contacto", "support", "soporte", "sales",
                  "ventas", "hello", "office", "billing", "abuse", "postmaster", "webmaster", "noreply",
@@ -353,6 +409,15 @@ def email_auth(domain: str) -> Dict[str, Any]:
     return out
 
 
+def mail_extras(domain: str) -> Dict[str, bool]:
+    """Estándares modernos de correo: MTA-STS, TLS-RPT y BIMI (solo registros DNS)."""
+    return {
+        "mta_sts": any(t.lower().startswith("v=stsv1") for t in dns_txt(f"_mta-sts.{domain}")),
+        "tls_rpt": any(t.lower().startswith("v=tlsrptv1") for t in dns_txt(f"_smtp._tls.{domain}")),
+        "bimi": any(t.lower().startswith("v=bimi1") for t in dns_txt(f"default._bimi.{domain}")),
+    }
+
+
 def gravatar_lookup(email: str) -> Dict[str, Any]:
     try:
         h = hashlib.md5(email.encode(), usedforsecurity=False).hexdigest()  # type: ignore[call-arg]
@@ -376,41 +441,129 @@ def gravatar_lookup(email: str) -> Dict[str, Any]:
     return info
 
 
+def pgp_lookup(email: str) -> Dict[str, Any]:
+    """¿Hay clave PGP publicada (y verificada por su titular) en keys.openpgp.org?"""
+    r = http_get(f"https://keys.openpgp.org/vks/v1/by-email/{quote(email)}", timeout=(5, 10))
+    return {"found": r.status == 200 and "BEGIN PGP PUBLIC KEY" in r.text, "checked": r.status in (200, 404)}
+
+
+def github_lookup(email: str) -> Dict[str, Any]:
+    """Cuentas de GitHub que muestran públicamente este email en su perfil."""
+    r = http_get("https://api.github.com/search/users?q=" + quote(email) + "+in:email", timeout=(5, 10),
+                 headers={"Accept": "application/vnd.github+json"})
+    if r.status == 200:
+        try:
+            items = json.loads(r.text).get("items", [])
+            return {"checked": True, "users": [{"login": i.get("login"), "url": i.get("html_url")} for i in items[:5]]}
+        except ValueError:
+            pass
+    if r.status in (403, 429):
+        return {"checked": False, "users": [], "note": "límite de la API de GitHub alcanzado"}
+    return {"checked": r.status == 200, "users": []}
+
+
+def hibp_lookup(email: str) -> Dict[str, Any]:
+    """Have I Been Pwned (servicio autorizado). Requiere tu propia clave en HIBP_API_KEY."""
+    key = os.environ.get("HIBP_API_KEY")
+    if not key:
+        return {"enabled": False, "note": "Define la variable de entorno HIBP_API_KEY (https://haveibeenpwned.com/API/Key)"}
+    r = http_get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email)}?truncateResponse=false",
+                 timeout=(6, 15), headers={"hibp-api-key": key, "user-agent": "LYRA-OSINT"})
+    if r.status == 404:
+        return {"enabled": True, "breaches": []}
+    if r.status == 200:
+        try:
+            return {"enabled": True, "breaches": [
+                {"name": b.get("Name"), "date": b.get("BreachDate"), "data": b.get("DataClasses", [])}
+                for b in json.loads(r.text)]}
+        except ValueError:
+            pass
+    return {"enabled": True, "error": {401: "clave inválida", 429: "límite de peticiones"}.get(r.status, f"HTTP {r.status}")}
+
+
+def email_observations(d: Dict[str, Any]) -> List[Dict[str, str]]:
+    o: List[Dict[str, str]] = []
+    free = d["domain"] in FREE_PROVIDERS
+    if not d["mx"]:
+        o.append(obs("bad", "El dominio no tiene registros MX: no puede recibir correo (email casi seguro inexistente)"))
+    if d["disposable"]:
+        o.append(obs("warn", "Dominio de correo desechable/temporal"))
+    o.append(obs("info", "Proveedor de correo gratuito/personal" if free else "Dominio propio (posible empresa u organización)"))
+    if d["role_account"]:
+        o.append(obs("info", "Cuenta genérica o de rol: no identifica a una persona concreta"))
+    age = d.get("domain_age_days")
+    if age is not None and not free:
+        o.append(obs("warn" if age < 90 else "info", f"Dominio registrado hace {age} días"))
+    a = d["auth"]
+    if not free and d["mx"]:
+        if not a["spf"]:
+            o.append(obs("warn", "Sin SPF: más fácil de suplantar"))
+        if not a["dmarc"]:
+            o.append(obs("warn", "Sin DMARC: sin política contra suplantación"))
+        elif a["dmarc_policy"] == "none":
+            o.append(obs("info", "DMARC en modo monitor (p=none): no bloquea suplantaciones"))
+        else:
+            o.append(obs("ok", f"DMARC con política '{a['dmarc_policy']}'"))
+    if d["gravatar"].get("found"):
+        o.append(obs("info", "Tiene perfil público en Gravatar"))
+    if d["github"].get("users"):
+        o.append(obs("info", "Aparece como email público en cuentas de GitHub"))
+    if d["pgp"].get("found"):
+        o.append(obs("info", "Tiene clave PGP publicada y verificada"))
+    return o
+
+
 class EmailAnalyzer:
-    def analyze(self, email: str, **_: Any) -> Dict[str, Any]:
+    def analyze(self, email: str, breaches: bool = False, **_: Any) -> Dict[str, Any]:
         email = email.strip().lower()
         if not EMAIL_RE.match(email):
             return {"type": "email", "target": email, "error": "Email inválido"}
         if not HAS_DNS:
             return {"type": "email", "target": email, "error": "Falta dnspython (pip install dnspython)"}
-        local, domain = email.rsplit("@", 1)
-        key = f"email_v3_{email}"
-        cached = cache.get(key)
-        if cached:
-            return cached
-        with cf.ThreadPoolExecutor(max_workers=3) as ex:
-            f_mx = ex.submit(dns_mx, domain)
-            f_auth = ex.submit(email_auth, domain)
-            f_grav = ex.submit(gravatar_lookup, email)
-            mx, auth, grav = f_mx.result(), f_auth.result(), f_grav.result()
-        provider = next((name for needle, name in MX_PROVIDERS
-                         if any(needle in m["exchange"].lower() for m in mx)), None)
-        base = re.sub(r"\+.*$", "", local)  # quita alias +tag
-        cands = {base, base.replace(".", ""), base.replace(".", "_")}
-        cands = sorted(c for c in cands if USERNAME_RE.match(c))
-        res = {"type": "email", "target": email, "timestamp": now(), "data": {
-            "local": local, "domain": domain, "role_account": base in ROLE_ACCOUNTS,
-            "username_candidates": cands,
-            "mx": mx, "provider": provider,
-            "disposable": domain in DISPOSABLE,
-            "auth": auth, "gravatar": grav}}
-        cache.set(key, res, 3600)
+        key = f"email_v31_{email}"
+        res = cache.get(key)
+        if not res:
+            local, domain = email.rsplit("@", 1)
+            with cf.ThreadPoolExecutor(max_workers=7) as ex:
+                f = {n: ex.submit(fn, a) for n, fn, a in (
+                    ("mx", dns_mx, domain), ("auth", email_auth, domain), ("extras", mail_extras, domain),
+                    ("grav", gravatar_lookup, email), ("pgp", pgp_lookup, email),
+                    ("gh", github_lookup, email), ("rdap", rdap_domain, domain))}
+                mx, auth, extras, grav, pgp, gh, rd = (f[k].result() for k in ("mx", "auth", "extras", "grav", "pgp", "gh", "rdap"))
+            provider = next((name for needle, name in MX_PROVIDERS
+                             if any(needle in m["exchange"].lower() for m in mx)), None)
+            base = re.sub(r"\+.*$", "", local)  # quita alias +tag
+            cands = sorted(c for c in {base, base.replace(".", ""), base.replace(".", "_")} if USERNAME_RE.match(c))
+            data = {"local": local, "domain": domain, "alias_tag": "+" in local,
+                    "role_account": base in ROLE_ACCOUNTS, "free_provider": domain in FREE_PROVIDERS,
+                    "username_candidates": cands, "mx": mx, "provider": provider,
+                    "disposable": domain in DISPOSABLE, "auth": auth, "extras": extras,
+                    "gravatar": grav, "pgp": pgp, "github": gh,
+                    "domain_registered": (rd.get("events") or {}).get("registration"),
+                    "domain_age_days": days_since((rd.get("events") or {}).get("registration"))}
+            res = {"type": "email", "target": email, "timestamp": now(), "data": data,
+                   "observations": email_observations(data)}
+            cache.set(key, res, 3600)
+        if breaches:  # las brechas NUNCA se guardan en caché
+            res = {**res, "data": {**res["data"], "breaches": hibp_lookup(email)}}
         return res
 
 
 # ==========================================================
-# TELÉFONO
+# TELÉFONO (datos locales de libphonenumber: 100% offline y pasivo)
 # ==========================================================
+PHONE_RISK = {
+    "PREMIUM_RATE": ("warn", "Tarifa premium: llamar o enviar SMS puede tener un coste elevado"),
+    "SHARED_COST": ("info", "Coste compartido: la llamada puede tener un coste especial"),
+    "VOIP": ("warn", "Número VoIP: fácil de obtener y poco trazable; habitual en spam/fraude, pero también en empresas"),
+    "TOLL_FREE": ("info", "Número gratuito: típico de atención al cliente de empresas"),
+    "PERSONAL_NUMBER": ("info", "Número personal redirigible"),
+    "UAN": ("info", "Número de acceso universal (centralita corporativa)"),
+    "VOICEMAIL": ("info", "Buzón de voz"),
+    "PAGER": ("info", "Buscapersonas"),
+}
+
+
 class PhoneAnalyzer:
     def analyze(self, number: str, region: Optional[str] = None, **_: Any) -> Dict[str, Any]:
         if not HAS_PHONE:
@@ -420,26 +573,152 @@ class PhoneAnalyzer:
         except phonenumbers.NumberParseException as e:
             return {"type": "phone", "target": number,
                     "error": f"No se pudo interpretar el número ({e}). Usa formato +CÓDIGO... o --region ES"}
+
+        def safe(fn: Any, default: Any = None) -> Any:
+            try:
+                return fn()
+            except Exception:
+                return default
+
+        pnf = phonenumbers.PhoneNumberFormat
         tipos = {v: k for k, v in vars(phonenumbers.PhoneNumberType).items() if k.isupper()}
+        reasons = {v: k for k, v in vars(phonenumbers.ValidationResult).items() if k.isupper()}
         valid = phonenumbers.is_valid_number(p)
-        return {"type": "phone", "target": number, "timestamp": now(), "data": {
+        line_type = tipos.get(phonenumbers.number_type(p), "UNKNOWN")
+        reg = phonenumbers.region_code_for_number(p)
+        tzs = [t for t in safe(lambda: list(pn_timezone.time_zones_for_number(p)), []) if t != "Etc/Unknown"]
+        data = {
             "valid": valid,
             "possible": phonenumbers.is_possible_number(p),
-            "e164": phonenumbers.format_number(p, phonenumbers.PhoneNumberFormat.E164),
-            "international": phonenumbers.format_number(p, phonenumbers.PhoneNumberFormat.INTERNATIONAL),
-            "national": phonenumbers.format_number(p, phonenumbers.PhoneNumberFormat.NATIONAL),
-            "region": phonenumbers.region_code_for_number(p),
-            "country_code": p.country_code,
-            "carrier": carrier.name_for_number(p, "es") or None,
-            "location": geocoder.description_for_number(p, "es") or None,
-            "timezones": list(pn_timezone.time_zones_for_number(p)),
-            "line_type": tipos.get(phonenumbers.number_type(p), "UNKNOWN"),
-        }}
+            "possible_reason": reasons.get(safe(lambda: phonenumbers.is_possible_number_with_reason(p)), "?"),
+            "e164": phonenumbers.format_number(p, pnf.E164),
+            "international": phonenumbers.format_number(p, pnf.INTERNATIONAL),
+            "national": phonenumbers.format_number(p, pnf.NATIONAL),
+            "rfc3966": phonenumbers.format_number(p, pnf.RFC3966),
+            "region": reg, "country_code": p.country_code,
+            "country_name": safe(lambda: geocoder.country_name_for_number(p, "es")) or None,
+            "carrier": safe(lambda: carrier.name_for_number(p, "es")) or None,
+            "location": safe(lambda: geocoder.description_for_number(p, "es")) or None,
+            "timezones": tzs,
+            "local_times": [{"tz": t, "now": local_time(t)} for t in tzs[:3] if local_time(t)],
+            "line_type": line_type,
+            "dialable_internationally": safe(lambda: phonenumbers.can_be_internationally_dialled(p)),
+            "portable_region": safe(lambda: carrier.is_mobile_number_portable_region(reg)),
+            "digits": len(str(p.national_number)),
+        }
+        o: List[Dict[str, str]] = []
+        if not valid:
+            o.append(obs("bad" if not data["possible"] else "warn",
+                         f"Número no válido en el plan de numeración ({data['possible_reason']})"))
+        if line_type in PHONE_RISK:
+            o.append(obs(*PHONE_RISK[line_type]))
+        if data["portable_region"]:
+            o.append(obs("info", "En esta región se permite portabilidad: el operador real puede ser distinto al original"))
+        if not data["carrier"]:
+            o.append(obs("info", "Sin datos de operador para este rango (normal en fijos o números nuevos)"))
+        o.append(obs("info", "Estos datos describen la numeración, NO al titular ni la ubicación del dispositivo"))
+        return {"type": "phone", "target": number, "timestamp": now(), "data": data, "observations": o}
 
 
 # ==========================================================
 # DOMINIO / IP
 # ==========================================================
+NS_HINTS = [("cloudflare.com", "Cloudflare"), ("awsdns", "AWS Route 53"), ("azure-dns", "Azure DNS"),
+            ("googledomains.com", "Google Domains"), ("domaincontrol.com", "GoDaddy"), ("godaddy", "GoDaddy"),
+            ("registrar-servers.com", "Namecheap"), ("digitalocean.com", "DigitalOcean"), ("hetzner", "Hetzner"),
+            ("ovh.net", "OVH"), ("dnsimple.com", "DNSimple"), ("nsone.net", "NS1"), ("ultradns", "UltraDNS"),
+            ("akam.net", "Akamai"), ("ionos", "IONOS"), ("gandi.net", "Gandi"), ("wixdns.net", "Wix"),
+            ("squarespace", "Squarespace"), ("vercel-dns.com", "Vercel"), ("netlify", "Netlify")]
+SPF_HINTS = [("_spf.google.com", "Google Workspace"), ("spf.protection.outlook.com", "Microsoft 365"),
+             ("sendgrid.net", "SendGrid"), ("mailgun.org", "Mailgun"), ("amazonses.com", "Amazon SES"),
+             ("servers.mcsv.net", "Mailchimp"), ("mandrillapp.com", "Mandrill"), ("zoho.", "Zoho"),
+             ("salesforce.com", "Salesforce"), ("hubspot", "HubSpot"), ("zendesk.com", "Zendesk"),
+             ("freshdesk", "Freshdesk"), ("postmarkapp.com", "Postmark"), ("sparkpostmail.com", "SparkPost"),
+             ("mailjet.com", "Mailjet"), ("protonmail.ch", "Proton Mail"), ("secureserver.net", "GoDaddy Mail")]
+TXT_HINTS = [("google-site-verification", "Google Search Console/Workspace"), ("ms=ms", "Microsoft 365"),
+             ("atlassian-domain-verification", "Atlassian"), ("facebook-domain-verification", "Meta"),
+             ("apple-domain-verification", "Apple"), ("docusign", "DocuSign"), ("stripe-verification", "Stripe"),
+             ("slack-domain-verification", "Slack"), ("adobe-idp-site-verification", "Adobe"),
+             ("onetrust", "OneTrust"), ("cloudflare-verify", "Cloudflare"), ("openai-domain-verification", "OpenAI"),
+             ("mongodb-site-verification", "MongoDB"), ("twilio-domain-verification", "Twilio"),
+             ("keybase-site-verification", "Keybase"), ("yandex-verification", "Yandex"),
+             ("pinterest-site-verification", "Pinterest"), ("shopify", "Shopify"), ("zoom", "Zoom"),
+             ("_github-pages-challenge", "GitHub Pages"), ("hubspot", "HubSpot"), ("miro-verification", "Miro")]
+
+
+def detect_tech(records: Dict[str, List[str]], auth: Dict[str, Any]) -> List[str]:
+    """Infiere servicios usados por el dominio a partir de registros DNS públicos."""
+    found = set()
+    ns = " ".join(records.get("NS", [])).lower()
+    found |= {name for needle, name in NS_HINTS if needle in ns}
+    spf = (auth.get("spf") or "").lower()
+    found |= {name for needle, name in SPF_HINTS if needle in spf}
+    txt = " ".join(records.get("TXT", [])).lower()
+    found |= {name for needle, name in TXT_HINTS if needle in txt}
+    return sorted(found)
+
+
+def asn_lookup(ip: str) -> Dict[str, Any]:
+    """ASN, prefijo y organización vía DNS de Team Cymru (consulta DNS pura, pasiva)."""
+    key = f"asn_{ip}"
+    c = cache.get(key)
+    if c:
+        return c
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return {}
+    if addr.version == 4:
+        q = ".".join(reversed(str(addr).split("."))) + ".origin.asn.cymru.com"
+    else:
+        q = ".".join(reversed(addr.exploded.replace(":", ""))) + ".origin6.asn.cymru.com"
+    txt = dns_txt(q)
+    if not txt:
+        return {}
+    f = [x.strip() for x in txt[0].split("|")]
+    out: Dict[str, Any] = {"asn": f[0].split()[0] if f and f[0] else None,
+                           "prefix": f[1] if len(f) > 1 else None,
+                           "country": f[2] if len(f) > 2 else None,
+                           "registry": f[3] if len(f) > 3 else None}
+    if out["asn"]:
+        n = dns_txt(f"AS{out['asn']}.asn.cymru.com")
+        if n:
+            out["org"] = [x.strip() for x in n[0].split("|")][-1]
+    cache.set(key, out, 86400)
+    return out
+
+
+def is_tor_exit(ip: str) -> Optional[bool]:
+    lst = cache.get("tor_exit_list")
+    if lst is None:
+        r = http_get("https://check.torproject.org/torbulkexitlist", timeout=(5, 15), max_bytes=600_000)
+        if r.status != 200:
+            return None
+        lst = [x.strip() for x in r.text.splitlines() if x.strip() and not x.startswith("#")]
+        cache.set("tor_exit_list", lst, 3600)
+    return ip in lst
+
+
+def shodan_host(ip: str) -> Optional[Dict[str, Any]]:
+    """Datos ya indexados públicamente por Shodan (no escanea). Requiere SHODAN_API_KEY propia."""
+    key = os.environ.get("SHODAN_API_KEY")
+    if not key:
+        return None
+    r = http_get(f"https://api.shodan.io/shodan/host/{quote(ip)}?key={quote(key)}", timeout=(6, 20))
+    if r.status == 404:
+        return {"found": False}
+    if r.status != 200:
+        return {"error": f"HTTP {r.status}"}
+    try:
+        j = json.loads(r.text)
+    except ValueError:
+        return {"error": "respuesta inválida"}
+    return {"found": True, "org": j.get("org"), "isp": j.get("isp"), "os": j.get("os"),
+            "ports": sorted(j.get("ports", [])), "hostnames": j.get("hostnames", []), "tags": j.get("tags", []),
+            "products": sorted({d.get("product") for d in j.get("data", []) if d.get("product")}),
+            "last_update": j.get("last_update")}
+
+
 def rdap_domain(domain: str) -> Dict[str, Any]:
     key = f"rdap_{domain}"
     c = cache.get(key)
@@ -475,8 +754,8 @@ def rdap_domain(domain: str) -> Dict[str, Any]:
 
 
 def ct_subdomains(domain: str) -> Dict[str, Any]:
-    """Subdominios desde logs públicos de Certificate Transparency (crt.sh)."""
-    key = f"ct_{domain}"
+    """Subdominios y estadísticas desde Certificate Transparency (crt.sh)."""
+    key = f"ct_v31_{domain}"
     c = cache.get(key)
     if c:
         return c
@@ -487,24 +766,77 @@ def ct_subdomains(domain: str) -> Dict[str, Any]:
         rows = json.loads(r.text)
     except ValueError:
         return {"ok": False, "subdomains": [], "note": "respuesta truncada o inválida de crt.sh"}
-    subs = set()
+    subs, issuers, starts, wildcard = set(), {}, [], False
     for row in rows:
         for n in str(row.get("name_value", "")).split("\n"):
-            n = n.strip().lower().lstrip("*.")
+            n = n.strip().lower()
+            wildcard = wildcard or n.startswith("*.")
+            n = n.lstrip("*.")
             if n == domain or n.endswith("." + domain):
                 subs.add(n)
-    out = {"ok": True, "subdomains": sorted(subs)}
+        m = re.search(r"O=([^,]+)", str(row.get("issuer_name", "")))
+        if m:
+            issuers[m.group(1).strip('"')] = issuers.get(m.group(1).strip('"'), 0) + 1
+        if row.get("not_before"):
+            starts.append(str(row["not_before"]))
+    out = {"ok": True, "subdomains": sorted(subs), "certificates": len(rows), "wildcard": wildcard,
+           "first_cert": min(starts) if starts else None, "last_cert": max(starts) if starts else None,
+           "issuers": dict(sorted(issuers.items(), key=lambda x: -x[1])[:5])}
     cache.set(key, out, 6 * 3600)
     return out
 
 
 def wayback(domain: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": False, "closest": None, "first_capture": None}
     r = http_get(f"https://archive.org/wayback/available?url={quote(domain)}", timeout=(5, 12))
     try:
-        snap = json.loads(r.text).get("archived_snapshots", {}).get("closest")
-        return {"ok": True, "closest": snap}
+        out["closest"] = json.loads(r.text).get("archived_snapshots", {}).get("closest")
+        out["ok"] = True
     except ValueError:
-        return {"ok": False, "closest": None}
+        pass
+    r2 = http_get(f"https://web.archive.org/cdx/search/cdx?url={quote(domain)}&output=json&limit=1&fl=timestamp",
+                  timeout=(5, 15))
+    try:
+        rows = json.loads(r2.text)
+        if len(rows) > 1:
+            out["first_capture"] = rows[1][0]
+    except (ValueError, IndexError, TypeError):
+        pass
+    return out
+
+
+def domain_observations(d: Dict[str, Any]) -> List[Dict[str, str]]:
+    o: List[Dict[str, str]] = []
+    dns_r, a, rd = d["dns"], d["email_auth"], d["rdap"]
+    has_mail = bool(dns_r.get("MX"))
+    if not dns_r.get("A") and not dns_r.get("AAAA") and not has_mail:
+        o.append(obs("warn", "Sin registros A/AAAA ni MX: dominio inactivo, sin uso o inexistente"))
+    if has_mail:
+        if not a["spf"]:
+            o.append(obs("warn", "Sin SPF"))
+        elif a["spf_policy"] and "PERMISIVO" in a["spf_policy"]:
+            o.append(obs("bad", "SPF permisivo (+all): cualquiera puede enviar correo en su nombre"))
+        if not a["dmarc"]:
+            o.append(obs("warn", "Sin DMARC"))
+        elif a["dmarc_policy"] == "none":
+            o.append(obs("info", "DMARC solo en monitor (p=none)"))
+        else:
+            o.append(obs("ok", f"DMARC con política '{a['dmarc_policy']}'"))
+        if not d["mail_extras"]["mta_sts"]:
+            o.append(obs("info", "Sin MTA-STS (cifrado SMTP no forzado)"))
+    o.append(obs("ok", "DNSSEC activado") if d["dnssec"] else obs("info", "Sin DNSSEC"))
+    if not dns_r.get("CAA"):
+        o.append(obs("info", "Sin registros CAA: cualquier CA puede emitir certificados"))
+    ev = rd.get("events") or {}
+    age, left = days_since(ev.get("registration")), days_until(ev.get("expiration"))
+    if age is not None:
+        o.append(obs("warn" if age < 90 else "info", f"Registrado hace {age} días"))
+    if left is not None and left < 30:
+        o.append(obs("warn", f"El dominio caduca en {left} días"))
+    ct = d.get("subdomains") or {}
+    if ct.get("ok"):
+        o.append(obs("info", f"{len(ct['subdomains'])} subdominios públicos vistos en certificados"))
+    return o
 
 
 class DomainAnalyzer:
@@ -514,19 +846,23 @@ class DomainAnalyzer:
             return {"type": "domain", "target": domain, "error": "Dominio inválido"}
         if not HAS_DNS:
             return {"type": "domain", "target": domain, "error": "Falta dnspython (pip install dnspython)"}
-        with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        with cf.ThreadPoolExecutor(max_workers=6) as ex:
             f_rdap = ex.submit(rdap_domain, domain)
             f_ct = None if fast else ex.submit(ct_subdomains, domain)
             f_wb = None if fast else ex.submit(wayback, domain)
+            f_ex = ex.submit(mail_extras, domain)
+            f_sec = ex.submit(lambda: bool(dns_query(domain, "DS")))
             records = {t: dns_simple(domain, t) for t in ("A", "AAAA", "NS", "CNAME", "CAA")}
             records["MX"] = [f"{m['exchange']} (prio {m['preference']})" for m in dns_mx(domain)]
             records["TXT"] = dns_txt(domain)
             auth = email_auth(domain)
-            res = {"type": "domain", "target": domain, "timestamp": now(), "data": {
-                "dns": records, "email_auth": auth, "rdap": f_rdap.result(),
-                "subdomains": f_ct.result() if f_ct else None,
-                "wayback": f_wb.result() if f_wb else None}}
-        return res
+            hosting = [{"ip": ip, **asn_lookup(ip)} for ip in (records["A"] + records["AAAA"])[:3]]
+            data = {"dns": records, "email_auth": auth, "mail_extras": f_ex.result(), "dnssec": f_sec.result(),
+                    "tech": detect_tech(records, auth), "hosting": hosting, "rdap": f_rdap.result(),
+                    "subdomains": f_ct.result() if f_ct else None,
+                    "wayback": f_wb.result() if f_wb else None}
+        return {"type": "domain", "target": domain, "timestamp": now(), "data": data,
+                "observations": domain_observations(data)}
 
 
 class IPAnalyzer:
@@ -537,14 +873,20 @@ class IPAnalyzer:
             return {"type": "ip", "target": ip, "error": "IP inválida"}
         if addr.is_private or addr.is_loopback or addr.is_reserved or addr.is_link_local:
             return {"type": "ip", "target": ip, "error": "IP privada/reservada: no hay datos públicos"}
-        ptr: List[str] = []
-        if HAS_DNS:
-            try:
-                ptr = [str(x).rstrip(".") for x in
-                       _resolver().resolve(dns.reversename.from_address(str(addr)), "PTR")]
-            except Exception:
-                pass
-        r = http_get(f"https://rdap.org/ip/{quote(str(addr))}", timeout=(6, 20))
+        s = str(addr)
+        with cf.ThreadPoolExecutor(max_workers=4) as ex:
+            f_asn = ex.submit(asn_lookup, s)
+            f_tor = ex.submit(is_tor_exit, s)
+            f_sh = ex.submit(shodan_host, s)
+            f_rdap = ex.submit(http_get, f"https://rdap.org/ip/{quote(s)}", (6, 20))
+            ptr: List[str] = []
+            if HAS_DNS:
+                try:
+                    ptr = [str(x).rstrip(".") for x in _resolver().resolve(dns.reversename.from_address(s), "PTR")]
+                except Exception:
+                    pass
+            r = f_rdap.result()
+            asn, tor, sh = f_asn.result(), f_tor.result(), f_sh.result()
         info: Dict[str, Any] = {}
         if r.status == 200:
             try:
@@ -553,8 +895,19 @@ class IPAnalyzer:
                         "range": f"{j.get('startAddress')} - {j.get('endAddress')}", "type": j.get("type")}
             except ValueError:
                 pass
-        return {"type": "ip", "target": str(addr), "timestamp": now(),
-                "data": {"version": addr.version, "reverse_dns": ptr, "rdap": info}}
+        o: List[Dict[str, str]] = []
+        if tor:
+            o.append(obs("warn", "Es un nodo de salida de Tor (el tráfico no identifica a un usuario concreto)"))
+        elif tor is False:
+            o.append(obs("ok", "No figura como nodo de salida de Tor"))
+        if asn.get("org"):
+            o.append(obs("info", f"Pertenece a {asn['org']} (AS{asn.get('asn')})"))
+        if sh is None:
+            o.append(obs("info", "Para ver puertos/servicios ya indexados define SHODAN_API_KEY (opcional)"))
+        o.append(obs("info", "País/red son los del registro (RIR/ASN), no la ubicación física exacta"))
+        return {"type": "ip", "target": s, "timestamp": now(), "observations": o,
+                "data": {"version": addr.version, "reverse_dns": ptr, "rdap": info, "asn": asn,
+                         "tor_exit": tor, "shodan": sh}}
 
 
 # ==========================================================
@@ -643,6 +996,39 @@ SITES: List[Tuple[str, str, str]] = [
     ("Duolingo", "pro", "https://www.duolingo.com/profile/{username}"),
     ("KhanAcademy", "pro", "https://www.khanacademy.org/profile/{username}"),
     ("Wikipedia (User)", "pro", "https://en.wikipedia.org/wiki/User:{username}"),
+    # dev / paquetes / IA
+    ("Codeberg", "dev", "https://codeberg.org/{username}"),
+    ("HuggingFace", "dev", "https://huggingface.co/{username}"),
+    ("PyPI", "dev", "https://pypi.org/user/{username}/"),
+    ("npm", "dev", "https://www.npmjs.com/~{username}"),
+    ("DockerHub", "dev", "https://hub.docker.com/u/{username}"),
+    ("RubyGems", "dev", "https://rubygems.org/profiles/{username}"),
+    ("Packagist", "dev", "https://packagist.org/users/{username}/"),
+    ("Hackaday", "dev", "https://hackaday.io/{username}"),
+    ("ProductHunt", "dev", "https://www.producthunt.com/@{username}"),
+    ("HackerOne", "dev", "https://hackerone.com/{username}"),
+    ("OpenStreetMap", "dev", "https://www.openstreetmap.org/user/{username}"),
+    ("Instructables", "dev", "https://www.instructables.com/member/{username}/"),
+    ("Thingiverse", "dev", "https://www.thingiverse.com/{username}/designs"),
+    ("SlideShare", "dev", "https://www.slideshare.net/{username}"),
+    ("SpeakerDeck", "dev", "https://speakerdeck.com/{username}"),
+    # social federado / blogs
+    ("Fosstodon", "social", "https://fosstodon.org/@{username}"),
+    ("Mas.to", "social", "https://mas.to/@{username}"),
+    ("InfoSec.Exchange", "social", "https://infosec.exchange/@{username}"),
+    ("LiveJournal", "social", "https://{username}.livejournal.com"),
+    ("Imgflip", "social", "https://imgflip.com/user/{username}"),
+    # creativos / media
+    ("Unsplash", "creative", "https://unsplash.com/@{username}"),
+    ("Pexels", "creative", "https://www.pexels.com/@{username}/"),
+    ("Giphy", "creative", "https://giphy.com/{username}"),
+    ("Gumroad", "creative", "https://{username}.gumroad.com"),
+    ("Newgrounds", "creative", "https://{username}.newgrounds.com"),
+    ("Audiomack", "media", "https://audiomack.com/{username}"),
+    ("Smule", "media", "https://www.smule.com/{username}"),
+    ("Genius", "media", "https://genius.com/{username}"),
+    ("Speedrun.com", "gaming", "https://www.speedrun.com/users/{username}"),
+    ("Archive.org", "pro", "https://archive.org/details/@{username}"),
 ]
 CATEGORIES = sorted({s[1] for s in SITES})
 
@@ -887,71 +1273,137 @@ def make_dorks(target: str) -> Dict[str, Any]:
 
 
 # ==========================================================
-# RENDER
+# VARIANTES DE USERNAME A PARTIR DE UN NOMBRE
 # ==========================================================
+def name_variants(full_name: str, limit: int = 60) -> List[str]:
+    s = unicodedata.normalize("NFKD", full_name).encode("ascii", "ignore").decode().lower()
+    parts = re.findall(r"[a-z0-9]+", s)
+    if not parts:
+        return []
+    f, l = parts[0], parts[-1]
+    cands: List[str] = [f]
+    if len(parts) > 1:
+        for sp in ("", ".", "_", "-"):
+            cands += [f + sp + l, l + sp + f, f[0] + sp + l, f + sp + l[0], l + sp + f[0]]
+        cands += [l, f[0] + l, l + f[0]]
+        if len(parts) > 2:
+            m = parts[1]
+            cands += [f + m[0] + l, f + "." + m[0] + "." + l]
+    seen, out = set(), []
+    for c in cands:
+        if c not in seen and len(c) >= 3 and USERNAME_RE.match(c):
+            seen.add(c)
+            out.append(c)
+    return out[:limit]
+
+
+# ==========================================================
+# RENDER (terminal)
+# ==========================================================
+ICON = {"bad": "🔴", "warn": "🟠", "info": "🔵", "ok": "🟢"}
+
+
 def _yn(v: Any) -> str:
     return f"{C.GREEN}✅{C.RESET}" if v else f"{C.RED}❌{C.RESET}"
 
 
+def obs_block(r: Dict[str, Any]) -> str:
+    items = r.get("observations")
+    if not items:
+        return ""
+    lines = [sec("Observaciones")]
+    lines += [f"{C.WHITE}  {ICON.get(x['level'], '•')} {x['text']}{C.RESET}" for x in items]
+    return "\n".join(lines)
+
+
 def render(r: Dict[str, Any]) -> str:
-    kind = r.get("type")
     if "error" in r:
         return f"\n{C.RED}❌ [{r.get('target', '')}] {r['error']}{C.RESET}"
     fn = {"email": render_email, "phone": render_phone, "domain": render_domain, "ip": render_ip,
-          "username": render_user, "dorks": render_dorks}.get(str(kind))
-    return fn(r) if fn else json.dumps(r, indent=2, ensure_ascii=False, default=str)
+          "username": render_user, "dorks": render_dorks, "variants": render_variants}.get(str(r.get("type")))
+    if not fn:
+        return json.dumps(r, indent=2, ensure_ascii=False, default=str)
+    return fn(r) + "\n" + obs_block(r)
 
 
 def render_email(r: Dict[str, Any]) -> str:
     d = r["data"]
     o = [hdr("📧 ANÁLISIS DE EMAIL"), kv("Email", r["target"]), kv("Dominio", d["domain"])]
+    if d.get("domain_registered") and not d["free_provider"]:
+        o.append(kv("Dominio registrado", f"{d['domain_registered'][:10]} ({d['domain_age_days']} días)"))
     o.append(sec("Servidores MX"))
     if d["mx"]:
         o += [f"{C.WHITE}  📤 {m['exchange']} (prio {m['preference']})" for m in d["mx"][:5]]
         if d["provider"]:
             o.append(kv("  Proveedor probable", d["provider"]))
     else:
-        o.append(f"{C.YELLOW}  ⚠️ Sin registros MX: el dominio no recibe correo{C.RESET}")
-    o.append(sec("Calidad del email"))
-    o.append(f"{C.WHITE}  Dominio desechable: {'⚠️ SÍ' if d['disposable'] else '✅ NO'}")
-    o.append(f"{C.WHITE}  Cuenta de rol (info@, admin@...): {'sí' if d['role_account'] else 'no'}")
-    a = d["auth"]
+        o.append(f"{C.YELLOW}  ⚠️ Sin registros MX{C.RESET}")
+    a, ex = d["auth"], d["extras"]
     o.append(sec("Autenticación del dominio (DNS público)"))
     o.append(f"{C.WHITE}  SPF:   {_yn(a['spf'])} {a['spf_policy'] or ''}")
     o.append(f"{C.WHITE}  DKIM:  {_yn(a['dkim_selectors'])} {', '.join(a['dkim_selectors']) or '(selectores comunes no encontrados)'}")
     o.append(f"{C.WHITE}  DMARC: {_yn(a['dmarc'])} {('política: ' + a['dmarc_policy']) if a['dmarc_policy'] else ''}")
+    o.append(f"{C.WHITE}  MTA-STS: {_yn(ex['mta_sts'])}   TLS-RPT: {_yn(ex['tls_rpt'])}   BIMI: {_yn(ex['bimi'])}")
+    o.append(sec("Huella pública asociada al email"))
     g = d["gravatar"]
-    o.append(sec("Gravatar (perfil público asociado al email)"))
     if g.get("found"):
-        o.append(f"{C.GREEN}  ✅ Perfil encontrado{C.RESET}")
+        o.append(f"{C.GREEN}  ✅ Gravatar{C.RESET}")
         for k, lbl in (("display_name", "Nombre"), ("preferred_username", "Usuario"), ("location", "Ubicación")):
             if g.get(k):
-                o.append(kv(f"  {lbl}", g[k]))
+                o.append(kv(f"     {lbl}", g[k]))
         for acc in g.get("accounts", []):
-            o.append(f"{C.WHITE}  🔗 {acc.get('name')}: {acc.get('url')}")
+            o.append(f"{C.WHITE}     🔗 {acc.get('name')}: {acc.get('url')}")
     else:
-        o.append(f"{C.GRAY}  Sin perfil público{C.RESET}")
+        o.append(f"{C.GRAY}  Gravatar: sin perfil{C.RESET}")
+    gh = d["github"]
+    if gh.get("users"):
+        o.append(f"{C.GREEN}  ✅ GitHub (email público en perfil):{C.RESET}")
+        o += [f"{C.WHITE}     🔗 {u['login']}  {C.GRAY}{u['url']}{C.RESET}" for u in gh["users"]]
+    else:
+        o.append(f"{C.GRAY}  GitHub: {gh.get('note') or 'sin cuentas con este email público'}{C.RESET}")
+    o.append(f"{C.WHITE}  PGP (keys.openpgp.org): {_yn(d['pgp'].get('found'))}")
+    if "breaches" in d:
+        b = d["breaches"]
+        o.append(sec("Brechas conocidas (Have I Been Pwned)"))
+        if not b.get("enabled"):
+            o.append(f"{C.YELLOW}  ⚠️ {b['note']}{C.RESET}")
+        elif b.get("error"):
+            o.append(f"{C.YELLOW}  ⚠️ {b['error']}{C.RESET}")
+        elif not b["breaches"]:
+            o.append(f"{C.GREEN}  ✅ Sin brechas registradas{C.RESET}")
+        else:
+            o.append(f"{C.RED}  {len(b['breaches'])} brechas:{C.RESET}")
+            for x in b["breaches"][:15]:
+                o.append(f"{C.WHITE}   • {x['name']} ({x['date']}): {C.GRAY}{', '.join(x['data'][:6])}{C.RESET}")
     if d["username_candidates"]:
         o.append(sec("Posibles usernames derivados"))
         o.append(f"{C.WHITE}  {', '.join(d['username_candidates'])}")
+    out = "\n".join(o) + C.RESET
     if r.get("pivot"):
-        o.append(render_user(r["pivot"]))
-    return "\n".join(o) + C.RESET
+        out += render_user(r["pivot"])
+    return out
 
 
 def render_phone(r: Dict[str, Any]) -> str:
     d = r["data"]
-    o = [hdr("📱 ANÁLISIS DE TELÉFONO"), kv("Entrada", r["target"]), kv("E.164", d["e164"]),
-         kv("Internacional", d["international"]), kv("Nacional", d["national"]),
-         kv("Válido", "✅ sí" if d["valid"] else ("⚠️ no (pero posible)" if d["possible"] else "❌ no")),
-         kv("País/Región", f"{d['region']} (+{d['country_code']})"),
-         kv("Tipo de línea", d["line_type"]),
-         kv("Operador (original)", d["carrier"] or "N/D"),
-         kv("Zona geográfica", d["location"] or "N/D"),
-         kv("Zonas horarias", ", ".join(d["timezones"]) or "N/D"),
-         f"\n{C.GRAY}ℹ️ El operador es el de la asignación original (la portabilidad puede haberlo cambiado) y la"
-         f" zona es la del prefijo: NO indica dónde está el dispositivo.{C.RESET}"]
-    return "\n".join(o)
+    o = [hdr("📱 ANÁLISIS DE TELÉFONO"), kv("Entrada", r["target"]),
+         kv("Válido", "✅ sí" if d["valid"] else f"❌ no ({d['possible_reason']})"),
+         sec("Formatos"), kv("  E.164", d["e164"]), kv("  Internacional", d["international"]),
+         kv("  Nacional", d["national"]), kv("  RFC3966", d["rfc3966"]),
+         sec("Numeración"),
+         kv("  País", f"{d['country_name'] or d['region']} ({d['region']}, +{d['country_code']})"),
+         kv("  Zona geográfica", d["location"] or "N/D"),
+         kv("  Tipo de línea", d["line_type"]),
+         kv("  Operador (asignación original)", d["carrier"] or "N/D"),
+         kv("  Dígitos nacionales", d["digits"]),
+         kv("  Marcable internacionalmente", "sí" if d["dialable_internationally"] else "no/N/D"),
+         kv("  Portabilidad en la región", "sí" if d["portable_region"] else "no/N/D")]
+    if d["timezones"]:
+        o.append(sec("Zona horaria"))
+        for t in d["timezones"][:4]:
+            lt = local_time(t)
+            o.append(f"{C.WHITE}  {t}{C.GRAY}{'  → ahora ' + lt if lt else ''}{C.RESET}")
+    return "\n".join(o) + C.RESET
 
 
 def render_domain(r: Dict[str, Any]) -> str:
@@ -977,29 +1429,43 @@ def render_domain(r: Dict[str, Any]) -> str:
         vals = d["dns"].get(t) or []
         o.append(f"{C.WHITE}  {t:<6}{C.RESET}{C.WHITE if vals else C.GRAY}{', '.join(vals[:6]) if vals else '—'}")
     txt = d["dns"].get("TXT") or []
-    o.append(f"{C.WHITE}  TXT   {C.RESET}{C.GRAY if not txt else C.WHITE}{'—' if not txt else ''}")
+    o.append(f"{C.WHITE}  TXT   {C.RESET}{C.GRAY}{'—' if not txt else ''}")
     for t in txt[:8]:
         o.append(f"{C.GRAY}        {t[:110]}{C.RESET}")
-    a = d["email_auth"]
+    o.append(f"{C.WHITE}  DNSSEC: {_yn(d['dnssec'])}{C.RESET}")
+    if d["hosting"]:
+        o.append(sec("Hosting / red (ASN)"))
+        for h in d["hosting"]:
+            o.append(f"{C.WHITE}  {h['ip']}  AS{h.get('asn', '?')}  {h.get('org', '')}  {C.GRAY}{h.get('prefix', '')} {h.get('country', '')}{C.RESET}")
+    if d["tech"]:
+        o.append(sec("Servicios detectados (por DNS: NS, SPF y verificaciones TXT)"))
+        o.append(f"{C.WHITE}  {', '.join(d['tech'])}{C.RESET}")
+    a, ex = d["email_auth"], d["mail_extras"]
     o.append(sec("Seguridad de correo"))
     o.append(f"{C.WHITE}  SPF {_yn(a['spf'])} {a['spf_policy'] or ''}   DMARC {_yn(a['dmarc'])} {a['dmarc_policy'] or ''}"
-             f"   DKIM {_yn(a['dkim_selectors'])}")
+             f"   DKIM {_yn(a['dkim_selectors'])}   MTA-STS {_yn(ex['mta_sts'])}   BIMI {_yn(ex['bimi'])}")
     sd = d.get("subdomains")
     if sd is not None:
-        o.append(sec("Subdominios (Certificate Transparency / crt.sh)"))
+        o.append(sec("Certificate Transparency (crt.sh)"))
         if sd.get("ok"):
             subs = sd["subdomains"]
-            o.append(kv("  Total", len(subs)))
+            o.append(kv("  Certificados", sd.get("certificates")))
+            o.append(kv("  Primer / último certificado", f"{(sd.get('first_cert') or '?')[:10]} / {(sd.get('last_cert') or '?')[:10]}"))
+            if sd.get("issuers"):
+                o.append(kv("  Emisores", ", ".join(f"{k} ({v})" for k, v in sd["issuers"].items())))
+            o.append(kv("  Wildcard", "sí" if sd.get("wildcard") else "no"))
+            o.append(kv("  Subdominios", len(subs)))
             o += [f"{C.WHITE}  • {s}" for s in subs[:40]]
             if len(subs) > 40:
-                o.append(f"{C.GRAY}  ... y {len(subs) - 40} más (usa --json para verlos todos){C.RESET}")
+                o.append(f"{C.GRAY}  ... y {len(subs) - 40} más (usa --json o -o informe.html para verlos todos){C.RESET}")
         else:
             o.append(f"{C.YELLOW}  ⚠️ {sd.get('note')}{C.RESET}")
     wb = d.get("wayback")
     if wb is not None:
         o.append(sec("Wayback Machine"))
-        snap = (wb or {}).get("closest")
-        o.append(f"{C.WHITE}  {snap['url'] + ' (' + snap['timestamp'] + ')' if snap else 'Sin capturas'}")
+        snap = wb.get("closest")
+        o.append(kv("  Primera captura", wb.get("first_capture") or "N/D"))
+        o.append(kv("  Captura más cercana", f"{snap['url']} ({snap['timestamp']})" if snap else "ninguna"))
     return "\n".join(o) + C.RESET
 
 
@@ -1007,13 +1473,24 @@ def render_ip(r: Dict[str, Any]) -> str:
     d = r["data"]
     o = [hdr("📡 ANÁLISIS DE IP"), kv("IP", r["target"]), kv("Versión", f"IPv{d['version']}"),
          kv("DNS inverso", ", ".join(d["reverse_dns"]) or "—")]
+    a = d.get("asn") or {}
+    if a:
+        o.append(sec("ASN (Team Cymru, DNS)"))
+        o += [kv("  ASN", f"AS{a.get('asn')} · {a.get('org', '')}"), kv("  Prefijo", a.get("prefix")),
+              kv("  País / RIR", f"{a.get('country')} / {a.get('registry')}")]
     if d["rdap"]:
-        for k, lbl in (("name", "Red"), ("handle", "Handle"), ("country", "País"),
-                       ("range", "Rango"), ("type", "Tipo")):
+        o.append(sec("RDAP"))
+        for k, lbl in (("name", "Red"), ("handle", "Handle"), ("country", "País"), ("range", "Rango"), ("type", "Tipo")):
             if d["rdap"].get(k):
-                o.append(kv(lbl, d["rdap"][k]))
-    else:
-        o.append(f"{C.YELLOW}RDAP no disponible{C.RESET}")
+                o.append(kv(f"  {lbl}", d["rdap"][k]))
+    sh = d.get("shodan")
+    if sh and sh.get("found"):
+        o.append(sec("Shodan (datos ya indexados)"))
+        o += [kv("  Org", sh.get("org")), kv("  Puertos", ", ".join(map(str, sh.get("ports", [])))),
+              kv("  Productos", ", ".join(sh.get("products", [])) or "—"),
+              kv("  Hostnames", ", ".join(sh.get("hostnames", [])) or "—")]
+    elif sh and sh.get("error"):
+        o.append(f"{C.YELLOW}Shodan: {sh['error']}{C.RESET}")
     return "\n".join(o) + C.RESET
 
 
@@ -1023,8 +1500,8 @@ def render_user(r: Dict[str, Any]) -> str:
     o = [hdr(f"👤 USERNAME - {r['engine']}"), kv("Username", r["target"])]
     if "checked" in r:
         o.append(kv("Sitios comprobados", r["checked"]))
-        o.append(kv("Coincidencias", f"{len(r['found'])} fiables, {len(r['possible'])} posibles, "
-                                      f"{len(r['inconclusive'])} no concluyentes, {r['not_found']} sin perfil"))
+        o.append(kv("Resultado", f"{len(r['found'])} fiables, {len(r['possible'])} posibles, "
+                                 f"{len(r['inconclusive'])} no concluyentes, {r['not_found']} sin perfil"))
     else:
         o.append(kv("Encontrado en", f"{len(r['found'])} plataformas"))
     if r["found"]:
@@ -1035,13 +1512,14 @@ def render_user(r: Dict[str, Any]) -> str:
         o.append(sec("🟡 Posibles (verificar a mano)"))
         o += [f"{C.YELLOW}  • {p['name']}{C.RESET}  {C.GRAY}{p['url']}{C.RESET}" for p in r["possible"]]
     if r.get("inconclusive"):
-        o.append(sec("⚪ No concluyentes (bloqueo, login obligatorio o respuesta idéntica para cualquier usuario)"))
+        o.append(sec("⚪ No concluyentes (bloqueo, login o respuesta idéntica para cualquier usuario)"))
         o.append(f"{C.GRAY}  {', '.join(p['name'] for p in r['inconclusive'])}{C.RESET}")
     if not r["found"] and not r.get("possible"):
         o.append(f"\n{C.YELLOW}⚠️ No se encontraron perfiles fiables{C.RESET}")
     if r.get("raw_output"):
         o.append(sec("Salida cruda"))
         o.append(f"{C.GRAY}{r['raw_output']}{C.RESET}")
+    o.append(f"\n{C.GRAY}ℹ️ Mismo username ≠ misma persona: verifica a mano antes de atribuir identidad.{C.RESET}")
     return "\n".join(o) + C.RESET
 
 
@@ -1050,6 +1528,142 @@ def render_dorks(r: Dict[str, Any]) -> str:
     for q in r["queries"]:
         o.append(f"{C.WHITE}  {q['q']}{C.RESET}\n{C.GRAY}    {q['url']}{C.RESET}")
     return "\n".join(o)
+
+
+def render_variants(r: Dict[str, Any]) -> str:
+    o = [hdr("🧩 VARIANTES DE USERNAME"), kv("Nombre", r["target"]), kv("Variantes", len(r["variants"]))]
+    o += [f"{C.WHITE}  {v}{C.RESET}" for v in r["variants"]]
+    o.append(f"\n{C.GRAY}Son hipótesis, no hechos: úsalas con 'user -f' y verifica cada coincidencia.{C.RESET}")
+    return "\n".join(o)
+
+
+# ==========================================================
+# INFORMES (HTML / Markdown) - todo el contenido se escapa
+# ==========================================================
+def _h(x: Any) -> str:
+    return html_lib.escape(str(x), quote=True)
+
+
+def _html_val(v: Any, depth: int = 0) -> str:
+    if depth > 8:
+        return _h(v)
+    if isinstance(v, dict):
+        rows = "".join(f"<tr><th>{_h(k)}</th><td>{_html_val(x, depth + 1)}</td></tr>" for k, x in v.items())
+        return f"<table>{rows}</table>" if rows else '<span class="mut">—</span>'
+    if isinstance(v, (list, tuple)):
+        if not v:
+            return '<span class="mut">—</span>'
+        return "<ul>" + "".join(f"<li>{_html_val(x, depth + 1)}</li>" for x in v) + "</ul>"
+    if v is None or v == "":
+        return '<span class="mut">—</span>'
+    if isinstance(v, bool):
+        return "✅" if v else "❌"
+    s = str(v)
+    if re.match(r"^https?://[^\s<>\"']+$", s, re.I):
+        return f'<a href="{_h(s)}" rel="noopener noreferrer nofollow" target="_blank">{_h(s)}</a>'
+    return _h(s)
+
+
+_REPORT_CSS = (
+    ":root{color-scheme:dark light;--bg:#0f1420;--card:#171e2e;--fg:#e6e9f0;--mut:#8a94a8;--ac:#ff8a2b;--bd:#262f45}"
+    "@media(prefers-color-scheme:light){:root{--bg:#f5f6fa;--card:#fff;--fg:#1c2233;--mut:#667086;--bd:#dfe3ee}}"
+    "body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}"
+    "h1{color:var(--ac);margin:0 0 4px}.sub{color:var(--mut);margin-bottom:24px}"
+    ".card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:18px;margin:0 0 20px;"
+    "overflow-x:auto}h2{margin:0 0 12px;font-size:18px}table{border-collapse:collapse;width:100%}"
+    "th{text-align:left;vertical-align:top;color:var(--mut);padding:4px 12px 4px 0;width:1%;white-space:nowrap}"
+    "td{padding:4px 0;word-break:break-word}ul{margin:0;padding-left:18px}.mut{color:var(--mut)}"
+    "a{color:var(--ac)}.obs{list-style:none;padding:0}.obs li{padding:6px 10px;margin:4px 0;border-radius:8px;"
+    "background:rgba(128,128,128,.12)}footer{color:var(--mut);font-size:12px;margin-top:24px}"
+)
+
+
+def build_html(results: List[Dict[str, Any]]) -> str:
+    cards = []
+    for r in results:
+        title = f"{str(r.get('type', '?')).upper()} · {r.get('target', '')}"
+        items = r.get("observations") or []
+        obs_html = ""
+        if items:
+            lis = "".join(f"<li>{ICON.get(x.get('level'), '•')} {_h(x.get('text'))}</li>" for x in items)
+            obs_html = f'<h3>Observaciones</h3><ul class="obs">{lis}</ul>'
+        body = _html_val({k: v for k, v in r.items() if k not in ("observations", "type")})
+        cards.append(f'<section class="card"><h2>{_h(title)}</h2>{obs_html}{body}</section>')
+    return ("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+            "<meta name=\"referrer\" content=\"no-referrer\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            f"<title>LYRA PRO - Informe</title><style>{_REPORT_CSS}</style></head><body>"
+            f"<h1>LYRA PRO</h1><div class=\"sub\">Informe OSINT pasivo · {_h(now())} · v{_h(__version__)}</div>"
+            + "".join(cards) +
+            "<footer>Solo fuentes públicas. Mismo dato ≠ misma persona: verificar antes de atribuir. "
+            "Uso legal y ético.</footer></body></html>")
+
+
+def build_md(results: List[Dict[str, Any]]) -> str:
+    out = [f"# LYRA PRO - Informe\n\n_{now()} · v{__version__}_\n"]
+    for r in results:
+        out.append(f"\n## {str(r.get('type', '?')).upper()} · {r.get('target', '')}\n")
+        for x in r.get("observations") or []:
+            out.append(f"- {ICON.get(x.get('level'), '•')} {x.get('text')}")
+        out.append("\n```json\n" + json.dumps({k: v for k, v in r.items() if k != "observations"},
+                                              ensure_ascii=False, indent=2, default=str) + "\n```\n")
+    return "\n".join(out)
+
+
+# ==========================================================
+# DOCTOR / HISTORIAL
+# ==========================================================
+def doctor() -> int:
+    print(hdr("🩺 DIAGNÓSTICO"))
+    problems = 0
+
+    def line(ok: Optional[bool], text: str) -> None:
+        nonlocal problems
+        mark = {True: f"{C.GREEN}✅", False: f"{C.RED}❌", None: f"{C.YELLOW}➖"}[ok]
+        problems += ok is False
+        print(f"  {mark}{C.RESET} {text}")
+
+    line(sys.version_info >= (3, 8), f"Python {sys.version.split()[0]} (se requiere ≥ 3.8)")
+    line(True, f"requests {requests.__version__}")
+    line(HAS_DNS, "dnspython" + ("" if HAS_DNS else "  → pip install dnspython"))
+    line(HAS_PHONE, "phonenumbers" + ("" if HAS_PHONE else "  → pip install phonenumbers"))
+    line(True if tracker.maigret else None, f"Maigret: {'instalado' if tracker.maigret else 'no instalado (opcional)'}")
+    line(True if tracker.sherlock else None, f"Sherlock: {'instalado' if tracker.sherlock else 'no instalado (opcional)'}")
+    for var, what in (("HIBP_API_KEY", "brechas de email"), ("SHODAN_API_KEY", "datos de IP indexados")):
+        line(True if os.environ.get(var) else None, f"{var}: {'definida' if os.environ.get(var) else 'sin definir'} ({what}, opcional)")
+    print(f"\n{C.CYAN}  Conectividad:{C.RESET}")
+    t0 = time.time()
+    line(bool(dns_query("example.com", "A")) if HAS_DNS else None, f"DNS ({time.time() - t0:.1f}s)")
+    for name, url in (("RDAP (rdap.org)", "https://rdap.org/domain/example.com"),
+                      ("crt.sh", "https://crt.sh/?q=lyra-doctor.invalid&output=json"),
+                      ("Wayback", "https://archive.org/wayback/available?url=example.com"),
+                      ("Gravatar", "https://en.gravatar.com/0.json"),
+                      ("GitHub API", "https://api.github.com/rate_limit"),
+                      ("keys.openpgp.org", "https://keys.openpgp.org/"),
+                      ("Tor exit list", "https://check.torproject.org/torbulkexitlist")):
+        t0 = time.time()
+        r = http_get(url, timeout=(5, 12), max_bytes=2000)
+        line(r.status != 0, f"{name} ({time.time() - t0:.1f}s){'' if r.status else '  → ' + r.error}")
+    print(f"\n  Datos locales: {HOME}")
+    return 1 if problems else 0
+
+
+def show_history(n: int = 30, clear: bool = False) -> None:
+    if clear:
+        try:
+            AUDIT_LOG.unlink()
+        except FileNotFoundError:
+            pass
+        print("Historial borrado")
+        return
+    if not AUDIT_LOG.exists():
+        print("Sin historial")
+        return
+    lines = AUDIT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+    print(hdr("🕘 HISTORIAL DE CONSULTAS"))
+    for ln in lines:
+        print(f"{C.GRAY}  {ln.replace(chr(9), '  |  ')}{C.RESET}")
 
 
 # ==========================================================
@@ -1065,13 +1679,15 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
         kind = detect_type(target)
         if kind == "username":
             target = target.lstrip("@")
-        elif kind == "domain" and "." in target and getattr(a, "_hint", True):
+        elif kind == "domain":
             print(f"{C.GRAY}(Interpretado como dominio. Si es un username usa 'user' o '@{target}'){C.RESET}",
                   file=sys.stderr)
     if not getattr(a, "no_log", False):
         audit(kind, target)
     if kind == "dorks":
         return [make_dorks(target)]
+    if kind == "variants":
+        return [{"type": "variants", "target": target, "variants": name_variants(target)}]
     if kind == "username":
         engine = getattr(a, "engine", "lyra")
         engines = ["lyra", "maigret", "sherlock"] if engine == "all" else [engine]
@@ -1086,7 +1702,8 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
             else:
                 out.append(tracker.track_sherlock(target, tool_timeout=getattr(a, "tool_timeout", 900)))
         return out
-    res = ANALYZERS[kind].analyze(target, region=getattr(a, "region", None), fast=getattr(a, "fast", False))
+    res = ANALYZERS[kind].analyze(target, region=getattr(a, "region", None), fast=getattr(a, "fast", False),
+                                  breaches=getattr(a, "breaches", False))
     if kind == "email" and getattr(a, "pivot", False) and "error" not in res:
         cands = res["data"]["username_candidates"]
         if cands:
@@ -1095,18 +1712,31 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
 
 
 def emit(results: List[Dict[str, Any]], a: argparse.Namespace) -> None:
-    if getattr(a, "json", False):
+    as_json = getattr(a, "json", False)
+    if as_json:
         text = json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2, default=str)
+    elif getattr(a, "plain", False) and results and results[0].get("type") == "variants":
+        text = "\n".join(results[0]["variants"])
     else:
         text = "\n".join(render(r) for r in results)
     print(text)
     out = getattr(a, "output", None)
-    if out:
-        try:
-            Path(out).write_text(ANSI_RE.sub("", text) + "\n", encoding="utf-8")
-            print(f"{C.GREEN}💾 Guardado en {out}{C.RESET}", file=sys.stderr)
-        except OSError as e:
-            print(f"{C.RED}No se pudo guardar: {e}{C.RESET}", file=sys.stderr)
+    if not out:
+        return
+    suffix = Path(out).suffix.lower()
+    try:
+        if as_json:
+            content = text
+        elif suffix in (".html", ".htm"):
+            content = build_html(results)
+        elif suffix == ".md":
+            content = build_md(results)
+        else:
+            content = ANSI_RE.sub("", text)
+        Path(out).write_text(content + "\n", encoding="utf-8")
+        print(f"{C.GREEN}💾 Guardado en {out}{C.RESET}", file=sys.stderr)
+    except OSError as e:
+        print(f"{C.RED}No se pudo guardar: {e}{C.RESET}", file=sys.stderr)
 
 
 # ==========================================================
@@ -1114,7 +1744,7 @@ def emit(results: List[Dict[str, Any]], a: argparse.Namespace) -> None:
 # ==========================================================
 def default_args(**kw: Any) -> argparse.Namespace:
     base = dict(json=False, output=None, no_log=False, engine="lyra", category=None, threads=20,
-                top_sites=500, tool_timeout=900, region=None, fast=False, pivot=False)
+                top_sites=500, tool_timeout=900, region=None, fast=False, pivot=False, breaches=False, plain=False)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -1122,6 +1752,8 @@ def default_args(**kw: Any) -> argparse.Namespace:
 def banner() -> None:
     mg = "✅" if tracker.maigret else "❌"
     sh = "✅" if tracker.sherlock else "❌"
+    hb = "✅" if os.environ.get("HIBP_API_KEY") else "➖"
+    sd = "✅" if os.environ.get("SHODAN_API_KEY") else "➖"
     print(f"""
 {C.ORANGE}   ██╗  ██╗   ██╗██████╗  █████╗
    ██║  ╚██╗ ██╔╝██╔══██╗██╔══██╗
@@ -1132,26 +1764,28 @@ def banner() -> None:
 {C.CYAN}          ✧  L Y R A  P R O  v{__version__}  ✧{C.RESET}
 {C.YELLOW}      🔍 OSINT pasivo · fuentes públicas · uso ético{C.RESET}
 {C.WHITE}      📊 {len(SITES)} sitios (motor LYRA con calibración)
-      {mg} Maigret    {sh} Sherlock{C.RESET}
-{C.GRAY}      Sin login · sin envío de mensajes · sin sondeo SMTP{C.RESET}""")
+      {mg} Maigret   {sh} Sherlock   {hb} HIBP   {sd} Shodan{C.RESET}
+{C.GRAY}      Sin login · sin mensajes · sin sondeo SMTP · informes HTML/MD{C.RESET}""")
 
 
 def interactive() -> None:
-    items = [("1", "📱 Teléfono", "phone"), ("2", "📧 Email", "email"), ("3", "🌐 Dominio", "domain"),
-             ("4", "📡 IP", "ip"), ("5", "👤 Username (LYRA)", "user_lyra"),
-             ("6", "⚡ Username (Maigret)", "user_maigret"), ("7", "⚡ Username (Sherlock)", "user_sherlock"),
-             ("8", "🤖 Automático", "auto"), ("9", "🔎 Dorks", "dorks"),
-             ("10", "🔧 Instalar Maigret/Sherlock", "install"), ("11", "🧹 Limpiar caché", "cache"),
-             ("0", "🚪 Salir", "exit")]
+    items = [("1", "📱 Teléfono", "phone"), ("2", "📧 Email", "email"),
+             ("3", "📧 Email + brechas (HIBP, solo tu email o con permiso)", "email_b"),
+             ("4", "🌐 Dominio", "domain"), ("5", "📡 IP", "ip"),
+             ("6", "👤 Username (LYRA)", "user_lyra"), ("7", "⚡ Username (Maigret)", "user_maigret"),
+             ("8", "⚡ Username (Sherlock)", "user_sherlock"), ("9", "🧩 Variantes de un nombre", "variants"),
+             ("10", "🤖 Automático", "auto"), ("11", "🔎 Dorks", "dorks"), ("12", "🩺 Diagnóstico", "doctor"),
+             ("13", "🕘 Historial", "history"), ("14", "🔧 Instalar Maigret/Sherlock", "install"),
+             ("15", "🧹 Limpiar caché", "cache"), ("0", "🚪 Salir", "exit")]
     while True:
         os.system("cls" if os.name == "nt" else "clear")
         banner()
         print(f"\n{C.CYAN}{C.BOLD}  MENÚ{C.RESET}")
         for k, label, _ in items:
-            print(f"  {C.ORANGE}[{k}]{C.RESET} {label}")
+            print(f"  {C.ORANGE}[{k:>2}]{C.RESET} {label}")
         choice = input(f"\n{C.ORANGE}Elige: {C.RESET}").strip()
         action = next((x[2] for x in items if x[0] == choice), None)
-        if action in (None,):
+        if action is None:
             continue
         if action == "exit":
             print(f"{C.GREEN}👋 ¡Hasta luego!{C.RESET}")
@@ -1164,15 +1798,26 @@ def interactive() -> None:
             elif action == "cache":
                 cache.clear()
                 print(f"{C.GREEN}Caché vaciada{C.RESET}")
+            elif action == "doctor":
+                doctor()
+            elif action == "history":
+                show_history()
             else:
                 target = input(f"{C.WHITE}Objetivo: {C.RESET}").strip()
                 if target:
-                    kind = "username" if action.startswith("user_") else action
-                    a = default_args(engine=action.split("_")[1] if action.startswith("user_") else "lyra")
-                    if kind == "phone" and not target.startswith("+"):
+                    a = default_args()
+                    kind = action
+                    if action == "email_b":
+                        kind, a.breaches = "email", True
+                    elif action.startswith("user_"):
+                        kind, a.engine = "username", action.split("_")[1]
+                    elif action == "phone" and not target.startswith("+"):
                         a.region = input("Región (ej. ES) o vacío: ").strip() or None
+                    out = input("Guardar informe (ej. informe.html / .md / .json) o Enter: ").strip()
+                    a.output = out or None
+                    a.json = bool(out) and out.lower().endswith(".json")
                     print(f"\n{C.GRAY}Analizando...{C.RESET}")
-                    emit(execute("auto" if action == "auto" else kind, target, a), a)
+                    emit(execute(kind, target, a), a)
         except KeyboardInterrupt:
             print(f"\n{C.YELLOW}Cancelado{C.RESET}")
         input(f"\n{C.GRAY}Enter para continuar...{C.RESET}")
@@ -1184,7 +1829,7 @@ def interactive() -> None:
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", help="salida en JSON")
-    common.add_argument("-o", "--output", help="guardar resultado en archivo")
+    common.add_argument("-o", "--output", help="guardar (.html, .md, .json o texto según extensión)")
     common.add_argument("-f", "--file", help="archivo con un objetivo por línea")
     common.add_argument("--no-color", action="store_true")
     common.add_argument("--no-log", action="store_true", help="no registrar en audit.log")
@@ -1194,15 +1839,17 @@ def build_parser() -> argparse.ArgumentParser:
     for name, helptxt in (("email", "analizar email"), ("phone", "analizar teléfono"),
                           ("domain", "analizar dominio"), ("ip", "analizar IP"),
                           ("user", "buscar username"), ("auto", "detectar tipo automáticamente"),
-                          ("dorks", "generar dorks de búsqueda")):
+                          ("dorks", "generar dorks de búsqueda"), ("variants", "variantes de username desde un nombre")):
         sp = sub.add_parser(name, parents=[common], help=helptxt)
         sp.add_argument("target", nargs="?")
-        if name == "phone":
+        if name in ("phone", "auto"):
             sp.add_argument("--region", help="región por defecto si no hay prefijo (ej. ES)")
-        if name == "domain":
+        if name in ("domain", "auto"):
             sp.add_argument("--fast", action="store_true", help="omitir crt.sh y Wayback")
-        if name == "email":
+        if name in ("email", "auto"):
             sp.add_argument("--pivot", action="store_true", help="buscar el username derivado del email")
+            sp.add_argument("--breaches", action="store_true",
+                            help="consultar HIBP (requiere HIBP_API_KEY; solo tu email o con autorización)")
         if name in ("user", "auto", "email"):
             sp.add_argument("--threads", type=int, default=20)
         if name in ("user", "auto"):
@@ -1210,15 +1857,18 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--category", choices=CATEGORIES, help="limitar motor LYRA a una categoría")
             sp.add_argument("--top-sites", type=int, default=500, help="Maigret: nº de sitios top")
             sp.add_argument("--tool-timeout", type=int, default=900)
-        if name == "auto":
-            sp.add_argument("--region")
-            sp.add_argument("--fast", action="store_true")
-            sp.add_argument("--pivot", action="store_true")
+        if name == "variants":
+            sp.add_argument("--plain", action="store_true", help="solo la lista, una por línea (para 'user -f')")
     ins = sub.add_parser("install", help="instalar Maigret/Sherlock en un venv aislado")
     ins.add_argument("which", nargs="?", choices=["maigret", "sherlock", "all"], default="all")
     ca = sub.add_parser("cache", help="gestionar caché")
     ca.add_argument("action", choices=["clear"])
-    sub.add_parser("menu", help="menú interactivo")
+    hi = sub.add_parser("history", help="ver el registro local de consultas")
+    hi.add_argument("-n", type=int, default=30)
+    hi.add_argument("--clear", action="store_true")
+    hi.add_argument("--no-color", action="store_true")
+    sub.add_parser("doctor", help="diagnóstico de dependencias y conectividad").add_argument("--no-color", action="store_true")
+    sub.add_parser("menu", help="menú interactivo").add_argument("--no-color", action="store_true")
     return p
 
 
@@ -1237,6 +1887,11 @@ def main() -> int:
         if args.cmd == "cache":
             cache.clear()
             print("Caché vaciada")
+            return 0
+        if args.cmd == "doctor":
+            return doctor()
+        if args.cmd == "history":
+            show_history(args.n, args.clear)
             return 0
         targets: List[str] = [args.target] if args.target else []
         if args.file:
@@ -1257,6 +1912,12 @@ def main() -> int:
     except KeyboardInterrupt:
         print(f"\n{C.YELLOW}⚠️ Interrumpido{C.RESET}", file=sys.stderr)
         return 130
+    except BrokenPipeError:
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
 
 
 if __name__ == "__main__":
