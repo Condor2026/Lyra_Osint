@@ -5,6 +5,8 @@
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![OSINT](https://img.shields.io/badge/OSINT-Open%20Source-orange)
 
+![Condor](Lyra.jpg)
+
 **LYRA PRO** es una herramienta OSINT (Open Source Intelligence) diseñada para investigadores, periodistas y profesionales de la seguridad. Permite consultar información pública de **teléfonos**, **emails**, **dominios** y **usernames** de forma ética y legal, utilizando únicamente scraping y APIs gratuitas.
 
 ---
