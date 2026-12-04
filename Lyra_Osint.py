@@ -1,7 +1,8 @@
+
 #!/usr/bin/env python3
 # ==========================================================
-# LYRA PRO v3.2 - OSINT PASIVO DE FUENTES PÚBLICAS
-# By: Condor2026
+# LYRA PRO v3.4 - OSINT PASIVO DE FUENTES PÚBLICAS
+# By:Condor2026
 # ----------------------------------------------------------
 # Solo consulta información pública (DNS, RDAP, logs de
 # transparencia de certificados, perfiles públicos, etc.).
@@ -24,14 +25,19 @@
 #   python lyra_pro.py exposure --email a@b.com --user alias --domain mio.com --purpose own
 #   python lyra_pro.py case new NOMBRE --purpose authorized | add | verify | graph | report | purge
 #   python lyra_pro.py watch NOMBRE [--every 60]
+#   python lyra_pro.py headers correo.eml [--enrich]     (analiza cabeceras; '-' = stdin)
+#   python lyra_pro.py scan https://sitio.tld/x | 8.8.8.8 | dominio.tld | <hash> | archivo.bin
+#        [--local-only] [--keyless] [--strip-query] [--submit --yes]   (VirusTotal y más fuentes)
 #   python lyra_pro.py install [maigret|sherlock|all]
 #   python lyra_pro.py cache clear
 # Opciones comunes: --json  -o informe.html|.md|.json|.txt  -f LISTA.txt  --no-color  --no-log
-# Claves opcionales (variables de entorno, nunca por argumento): HIBP_API_KEY, SHODAN_API_KEY
+# Claves opcionales (variables de entorno, nunca por argumento): HIBP_API_KEY, SHODAN_API_KEY,
+#   VT_API_KEY, GSB_API_KEY, ABUSEIPDB_API_KEY, ABUSECH_API_KEY, OTX_API_KEY, GREYNOISE_API_KEY
 # ==========================================================
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import hashlib
 import heapq
@@ -45,6 +51,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import string
 import subprocess
 import sys
@@ -55,9 +62,12 @@ import unicodedata
 import venv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email import header as email_header
+from email import parser as email_parser
+from email import utils as email_utils
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlunparse
 
 try:
     import requests
@@ -80,7 +90,7 @@ try:
 except ImportError:
     HAS_PHONE = False
 
-__version__ = "3.2"
+__version__ = "3.4"
 
 # ==========================================================
 # CONFIGURACIÓN Y RUTAS (en ~/.lyra, no en el directorio actual)
@@ -1324,11 +1334,12 @@ def obs_block(r: Dict[str, Any]) -> str:
 
 
 def render(r: Dict[str, Any]) -> str:
+    r = sanitize_obj(r)  # datos no confiables (DNS, emails, APIs): fuera secuencias de control/ANSI
     if "error" in r:
         return f"\n{C.RED}❌ [{r.get('target', '')}] {r['error']}{C.RESET}"
     fn = {"email": render_email, "phone": render_phone, "domain": render_domain, "ip": render_ip,
           "username": render_user, "dorks": render_dorks, "variants": render_variants,
-          "graph": render_graph, "exposure": render_exposure}.get(str(r.get("type")))
+          "graph": render_graph, "exposure": render_exposure, "headers": render_headers, "threat": render_threat}.get(str(r.get("type")))
     if not fn:
         return json.dumps(r, indent=2, ensure_ascii=False, default=str)
     return fn(r) + "\n" + obs_block(r)
@@ -1638,7 +1649,10 @@ def doctor() -> int:
     line(HAS_PHONE, "phonenumbers" + ("" if HAS_PHONE else "  → pip install phonenumbers"))
     line(True if tracker.maigret else None, f"Maigret: {'instalado' if tracker.maigret else 'no instalado (opcional)'}")
     line(True if tracker.sherlock else None, f"Sherlock: {'instalado' if tracker.sherlock else 'no instalado (opcional)'}")
-    for var, what in (("HIBP_API_KEY", "brechas de email"), ("SHODAN_API_KEY", "datos de IP indexados")):
+    for var, what in (("HIBP_API_KEY", "brechas de email"), ("SHODAN_API_KEY", "datos de IP indexados"),
+                      ("VT_API_KEY", "VirusTotal"), ("GSB_API_KEY", "Google Safe Browsing"), ("ABUSEIPDB_API_KEY", "AbuseIPDB"),
+                      ("ABUSECH_API_KEY", "URLhaus/ThreatFox/MalwareBazaar"), ("OTX_API_KEY", "AlienVault OTX"),
+                      ("GREYNOISE_API_KEY", "GreyNoise")):
         line(True if os.environ.get(var) else None, f"{var}: {'definida' if os.environ.get(var) else 'sin definir'} ({what}, opcional)")
     print(f"\n{C.CYAN}  Conectividad:{C.RESET}")
     t0 = time.time()
@@ -1649,7 +1663,10 @@ def doctor() -> int:
                       ("Gravatar", "https://en.gravatar.com/0.json"),
                       ("GitHub API", "https://api.github.com/rate_limit"),
                       ("keys.openpgp.org", "https://keys.openpgp.org/"),
-                      ("Tor exit list", "https://check.torproject.org/torbulkexitlist")):
+                      ("Tor exit list", "https://check.torproject.org/torbulkexitlist"),
+                      ("Shodan InternetDB", "https://internetdb.shodan.io/8.8.8.8"),
+                      ("CIRCL hashlookup", "https://hashlookup.circl.lu/info"),
+                      ("OpenPhish feed", "https://openphish.com/feed.txt")):
         t0 = time.time()
         r = http_get(url, timeout=(5, 12), max_bytes=2000)
         line(r.status != 0, f"{name} ({time.time() - t0:.1f}s){'' if r.status else '  → ' + r.error}")
@@ -1690,6 +1707,11 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
         elif kind == "domain":
             print(f"{C.GRAY}(Interpretado como dominio. Si es un username usa 'user' o '@{target}'){C.RESET}",
                   file=sys.stderr)
+    if kind == "threat":
+        k, ind = threat_kind(target)
+        if not getattr(a, "no_log", False):
+            audit(f"scan:{k or '?'}", (urlparse(ind).hostname or "") if k == "url" else (os.path.basename(ind) if k == "file" else ind))
+        return [run_threat(target, opts_from_args(a))]
     if not getattr(a, "no_log", False):
         audit(kind, target)
     if kind == "dorks":
@@ -1721,7 +1743,8 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
 
 def emit(results: List[Dict[str, Any]], a: argparse.Namespace) -> None:
     if getattr(a, "redact", False):
-        results = [redact_obj(r) for r in results]
+        results = [redact_ips(redact_obj(r)) if r.get("type") == "headers" else
+                   redact_urls(redact_obj(r)) if r.get("type") == "threat" else redact_obj(r) for r in results]
     as_json = getattr(a, "json", False)
     if as_json:
         text = json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2, default=str)
@@ -2348,7 +2371,7 @@ def render_exposure(r: Dict[str, Any]) -> str:
 CASES_DIR = HOME / "cases"
 CASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 GENESIS = "0" * 64
-IGNORE_KEYS = {"timestamp", "not_found", "checked", "inconclusive", "possible", "raw_output", "local_times",
+IGNORE_KEYS = {"last_analysis_date", "timestamp", "not_found", "checked", "inconclusive", "possible", "raw_output", "local_times",
                "observations", "pivot", "closest", "domain_age_days"}
 SOURCES_BY_TYPE = {
     "email": ["DNS público", "Gravatar", "GitHub API", "keys.openpgp.org", "rdap.org"],
@@ -2356,6 +2379,7 @@ SOURCES_BY_TYPE = {
     "ip": ["rdap.org", "Team Cymru (DNS)", "Tor Project", "DNS inverso"],
     "username": ["Perfiles públicos de cada sitio (URL en cada resultado)"],
     "phone": ["libphonenumber (datos locales)"],
+    "threat": ["VirusTotal", "Google Safe Browsing", "abuse.ch", "OpenPhish", "Quad9/Cloudflare DNS", "Shodan InternetDB", "otras (ver cada resultado)"],
 }
 
 
@@ -2661,6 +2685,1180 @@ def cmd_exposure(args: argparse.Namespace) -> int:
 
 
 # ==========================================================
+# ANALIZADOR DE CABECERAS DE EMAIL (local, defensivo)
+# Solo lee las cabeceras: el cuerpo y los adjuntos NO se leen.
+# ==========================================================
+MAX_HEADER_BYTES = 2_000_000
+BRANDS = ["paypal", "microsoft", "google", "apple", "amazon", "netflix", "facebook", "instagram", "linkedin",
+          "dhl", "fedex", "ups", "bbva", "santander", "caixabank", "correos", "whatsapp", "binance",
+          "coinbase", "dropbox", "docusign", "adobe", "outlook", "office365", "icloud", "telegram"]
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "$": "s", "@": "a"})
+
+
+def extract_headers(text: str) -> str:
+    """Devuelve solo el bloque de cabeceras (hasta la primera línea en blanco)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
+    lines = text.split("\n")
+    if lines and lines[0].startswith("From ") and ":" not in lines[0].split(" ", 1)[0]:
+        lines = lines[1:]  # línea 'From ' de formato mbox
+    out: List[str] = []
+    for ln in lines:
+        if not ln.strip():
+            break
+        out.append(ln)
+    return "\n".join(out)
+
+
+def read_headers_input(path: Optional[str]) -> str:
+    if path and path != "-":
+        with open(path, "rb") as f:
+            raw = f.read(MAX_HEADER_BYTES + 1)
+        if len(raw) > MAX_HEADER_BYTES:
+            raise ValueError("Archivo demasiado grande (máx. 2 MB)")
+        return extract_headers(raw.decode("utf-8", "replace"))
+    if sys.stdin.isatty():
+        print(f"{C.CYAN}Pega las cabeceras completas y termina con una línea que diga FIN (o Ctrl-D):{C.RESET}")
+    lines, size = [], 0
+    for ln in sys.stdin:
+        if ln.strip() == "FIN":
+            break
+        size += len(ln)
+        if size > MAX_HEADER_BYTES:
+            raise ValueError("Entrada demasiado grande (máx. 2 MB)")
+        lines.append(ln)
+    return extract_headers("".join(lines))
+
+
+def _unfold(v: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", v).strip() if v else ""
+
+
+def _dec(v: str) -> str:
+    try:
+        return str(email_header.make_header(email_header.decode_header(v)))
+    except Exception:
+        return v
+
+
+def _addr_domain(addr: str) -> str:
+    return addr.rsplit("@", 1)[1].strip().lower().rstrip(".>") if "@" in addr else ""
+
+
+def _aligned(a: str, b: str) -> bool:
+    return bool(a and b and (a == b or a.endswith("." + b) or b.endswith("." + a)))
+
+
+_SECOND_LEVEL = {"co", "com", "org", "net", "gov", "edu", "ac", "or", "ne"}
+
+
+def _sld(domain: str) -> str:
+    parts = domain.split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL:
+        return parts[-3]  # amazon.co.uk → amazon
+    return parts[-2] if len(parts) >= 2 else domain
+
+
+def _unicode_domain(domain: str) -> str:
+    try:
+        return domain.encode("ascii").decode("idna")
+    except Exception:
+        return domain
+
+
+def _scripts(domain: str) -> set:
+    out = set()
+    for ch in _unicode_domain(domain):
+        if ord(ch) > 127 and ch.isalpha():
+            out.add(unicodedata.name(ch, "UNKNOWN").split(" ")[0])
+    return out
+
+
+def _is_global(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def parse_received(h: str) -> Dict[str, Any]:
+    h = _unfold(h)
+    dt = None
+    if ";" in h:
+        h, _, d = h.rpartition(";")
+        try:
+            dt = email_utils.parsedate_to_datetime(d.strip())
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            dt = None
+    ips: List[str] = []
+    for m in re.finditer(r"[\[(](?:IPv6:)?([0-9A-Fa-f:.]{3,45})[\])]", h):
+        try:
+            ip = str(ipaddress.ip_address(m.group(1)))
+        except ValueError:
+            continue
+        if ip not in ips:
+            ips.append(ip)
+    frm, by, wth = (re.search(rf"\b{k}\s+(\S+)", h, re.I) for k in ("from", "by", "with"))
+    return {"from": frm.group(1) if frm else None, "by": by.group(1) if by else None,
+            "with": wth.group(1) if wth else None, "ips": ips, "public_ips": [i for i in ips if _is_global(i)],
+            "date": dt.isoformat() if dt else None, "_dt": dt}
+
+
+LEGIT_BRAND_DOMAINS = ("googleapis.com", "googleusercontent.com", "googlemail.com", "gstatic.com", "amazonaws.com",
+                       "amazon-adsystem.com", "microsoftonline.com", "office365.com", "windows.net", "azure.com",
+                       "live.com", "apple.com", "icloud.com")
+
+
+def lookalike_brand(domain: str) -> Optional[str]:
+    """Marca que el dominio parece imitar (heurística: puede dar falsos positivos).
+    Marca solo si un trozo del dominio ES la marca (tras normalizar 0→o, 1→l...) o la contiene siendo larga."""
+    uni = _unicode_domain(domain).lower()
+    if any(uni == d or uni.endswith("." + d) for d in LEGIT_BRAND_DOMAINS):
+        return None
+    sld = _sld(uni)
+    for b in BRANDS:
+        if sld == b:
+            return None  # dominio propio de la marca (paypal.com, paypal.es, amazon.co.uk...)
+    tokens = [t for lab in uni.split(".")[:-1] for t in re.split(r"[-_]", lab) if t]
+    for tok in tokens:
+        norm = tok.translate(_LEET).replace("rn", "m").replace("vv", "w")
+        for b in BRANDS:
+            if norm == b or (len(b) >= 6 and b in norm):
+                return b
+    return None
+
+
+def analyze_headers(text: str, enrich: bool = False) -> Dict[str, Any]:
+    msg = email_parser.HeaderParser().parsestr(text)
+    if not msg.keys():
+        return {"type": "headers", "target": "(vacío)", "error": "No se encontraron cabeceras válidas"}
+
+    def g(name: str) -> str:
+        return _unfold(msg.get(name))
+
+    name, addr = email_utils.parseaddr(_dec(g("From")))
+    from_dom = _addr_domain(addr)
+    rp_addr = email_utils.parseaddr(g("Return-Path"))[1]
+    rp_dom = _addr_domain(rp_addr)
+    rt_name, rt_addr = email_utils.parseaddr(_dec(g("Reply-To")))
+    rt_dom = _addr_domain(rt_addr)
+    mid_dom = _addr_domain(g("Message-ID").strip("<>"))
+
+    allres: Dict[str, List[str]] = {"spf": [], "dkim": [], "dmarc": [], "arc": []}
+    for h in msg.get_all("Authentication-Results") or []:
+        for m in re.finditer(r"\b(spf|dkim|dmarc|arc)\s*=\s*([a-z]+)", _unfold(h), re.I):
+            allres[m.group(1).lower()].append(m.group(2).lower())
+    rs = re.match(r"\s*(pass|fail|softfail|neutral|none|temperror|permerror)", g("Received-SPF"), re.I)
+    if rs and not allres["spf"]:
+        allres["spf"].append(rs.group(1).lower())
+    auth = {k: ("pass" if "pass" in v else v[0]) if v else None for k, v in allres.items()}
+
+    sigs = []
+    for h in msg.get_all("DKIM-Signature") or []:
+        h = _unfold(h)
+        pick = lambda k: (re.search(rf"\b{k}=([^;\s]+)", h) or [None, None])[1]
+        sigs.append({"d": (pick("d") or "").lower(), "s": pick("s"), "a": pick("a")})
+
+    hops = [parse_received(h) for h in reversed(msg.get_all("Received") or [])]  # origen → destino
+    prev = None
+    for hp in hops:
+        dt = hp["_dt"]
+        hp["delay_s"] = int((dt - prev).total_seconds()) if dt and prev else None
+        prev = dt or prev
+    origin_ip = next((ip for hp in hops for ip in hp["public_ips"]), None)
+    xip = g("X-Originating-IP").strip("[]") or None
+
+    data: Dict[str, Any] = {
+        "from_name": name, "from_addr": addr, "from_domain": from_dom, "reply_to": rt_addr or None,
+        "return_path": rp_addr or None, "to": _dec(g("To")) or None, "subject": _dec(g("Subject")) or None,
+        "date": g("Date") or None, "message_id": g("Message-ID") or None, "auth": auth, "dkim_signatures": sigs,
+        "hops": [{k: v for k, v in hp.items() if k != "_dt"} for hp in hops], "origin_ip": origin_ip,
+        "x_originating_ip": xip, "mailer": g("X-Mailer") or g("User-Agent") or None,
+        "bulk": bool(g("List-Unsubscribe") or g("List-Id")), "arc": bool(msg.get_all("ARC-Seal"))}
+
+    sig: List[Dict[str, str]] = []
+
+    def add(level: str, text_: str) -> None:
+        sig.append(obs(level, text_))
+
+    # --- autenticación ---
+    if not any(auth[k] for k in ("spf", "dkim", "dmarc")):
+        add("info", "Sin Authentication-Results: no se puede verificar la autenticación (cabecera ausente o incompleta)")
+    if auth["dmarc"] == "fail":
+        add("bad", "DMARC FALLÓ: el dominio del remitente no autoriza este mensaje")
+    elif auth["dmarc"] == "pass":
+        add("ok", "DMARC correcto")
+    if auth["spf"] in ("fail", "softfail", "permerror"):
+        add("bad" if auth["spf"] == "fail" else "warn", f"SPF {auth['spf']}: el servidor emisor no está autorizado por el dominio")
+    elif auth["spf"] == "pass":
+        add("ok", "SPF correcto")
+    if allres["dkim"] and "pass" not in allres["dkim"]:
+        if set(allres["dkim"]) == {"none"}:
+            add("warn", "Sin firma DKIM: el mensaje no se puede verificar criptográficamente")
+        else:
+            add("warn", f"DKIM no válido ({', '.join(sorted(set(allres['dkim'])))})")
+    elif auth["dkim"] == "pass":
+        add("ok", "Firma DKIM válida")
+    for s in sigs:
+        if s["a"] and "sha1" in s["a"].lower():
+            add("warn", f"Firma DKIM con algoritmo débil ({s['a']})")
+        if s["d"] and from_dom and not _aligned(s["d"], from_dom) and auth["dmarc"] != "pass":
+            add("warn", f"La firma DKIM es de '{s['d']}', no del dominio del remitente '{from_dom}'")
+    # --- identidad del remitente ---
+    if from_dom and rp_dom and not _aligned(from_dom, rp_dom):
+        add("warn", f"Return-Path ({rp_dom}) no coincide con el dominio del From ({from_dom}); normal en listas y servicios de envío")
+    if rt_dom and from_dom and not _aligned(rt_dom, from_dom):
+        add("bad" if rt_dom in FREE_PROVIDERS and from_dom not in FREE_PROVIDERS else "warn",
+            f"Reply-To apunta a otro dominio ({rt_dom}): las respuestas no irían al remitente aparente")
+    shown = re.search(r"[\w.+\-]+@([\w\-]+\.[\w.\-]+)", name or "")
+    if shown and shown.group(1).lower() != from_dom:
+        add("bad", f"El nombre visible muestra una dirección distinta ({shown.group(0)}) a la real ({addr})")
+    else:
+        sd = re.search(r"\b([a-z0-9\-]+\.(?:com|net|org|es|io|co|info|xyz|ru|de|uk|top|online))\b", (name or "").lower())
+        if sd and not _aligned(sd.group(1), from_dom):
+            add("warn", f"El nombre visible menciona '{sd.group(1)}' pero el remitente real es '{from_dom}'")
+    low = (name or "").lower()
+    for b in BRANDS:
+        if b in low and from_dom and _sld(from_dom) != b and not from_dom.endswith(f".{b}.com"):
+            add("warn", f"El nombre visible menciona '{b}' pero el dominio del remitente es '{from_dom}'")
+            break
+    if from_dom:
+        sc = _scripts(from_dom)
+        if from_dom.startswith("xn--") or ".xn--" in from_dom or sc:
+            non_latin = sc - {"LATIN"}
+            add("bad" if non_latin else "warn",
+                f"Dominio con caracteres internacionales ({_unicode_domain(from_dom)}): posible homógrafo"
+                + (f" [{', '.join(sorted(non_latin))}]" if non_latin else ""))
+        brand = lookalike_brand(from_dom)
+        if brand:
+            add("warn", f"El dominio '{from_dom}' parece imitar a '{brand}' (heurística: revisa a mano)")
+    if mid_dom and from_dom and not _aligned(mid_dom, from_dom):
+        add("info", f"El Message-ID viene de otro dominio ({mid_dom}); habitual con servicios de envío")
+    # --- fechas y ruta ---
+    dts = [hp["_dt"] for hp in hops if hp["_dt"]]
+    try:
+        hdr_dt = email_utils.parsedate_to_datetime(g("Date")) if g("Date") else None
+        if hdr_dt and hdr_dt.tzinfo is None:
+            hdr_dt = hdr_dt.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        hdr_dt = None
+    if hdr_dt and dts:
+        skew = (hdr_dt - min(dts)).total_seconds()
+        if skew > 86400:
+            add("warn", "La fecha del mensaje es posterior a su primer salto: fecha manipulada o reloj incorrecto")
+        elif skew < -2 * 86400:
+            add("info", f"La fecha del mensaje es {abs(int(skew // 86400))} días anterior a su entrega")
+    elif g("Date") and not hdr_dt:
+        add("warn", "Cabecera Date no interpretable")
+    if any(hp["delay_s"] is not None and hp["delay_s"] < -300 for hp in hops):
+        add("warn", "Marcas de tiempo de los saltos en orden inconsistente (relojes desajustados o cabeceras añadidas a mano)")
+    if len(hops) > 8:
+        add("info", f"Ruta larga: {len(hops)} saltos")
+    if not g("Message-ID"):
+        add("warn", "Sin Message-ID (los servidores legítimos siempre lo añaden)")
+    if xip:
+        add("info", "Incluye X-Originating-IP: identifica la red del remitente; trátala como dato personal")
+    if data["bulk"]:
+        add("info", "Mensaje de lista o envío masivo (List-Unsubscribe / List-Id)")
+    # --- enriquecimiento opcional: solo consultas DNS públicas ---
+    if enrich:
+        if not HAS_DNS:
+            add("info", "Enriquecimiento no disponible: falta dnspython")
+        else:
+            en: Dict[str, Any] = {}
+            if from_dom:
+                en["from_domain_auth"] = email_auth(from_dom)
+                if not en["from_domain_auth"]["dmarc"]:
+                    add("warn", f"'{from_dom}' no publica DMARC: cualquiera puede suplantarlo con más facilidad")
+            if origin_ip:
+                en["origin"] = {"ip": origin_ip, **asn_lookup(origin_ip), "tor_exit": is_tor_exit(origin_ip)}
+                if en["origin"].get("tor_exit"):
+                    add("warn", "El primer salto público es un nodo de salida de Tor")
+                try:
+                    lvl = run_threat(origin_ip, ThreatOpts(keyless=True)).get("data", {}).get("level")
+                    en["origin"]["reputation"] = lvl
+                    if lvl in ("PELIGROSO", "SOSPECHOSO"):
+                        add("bad" if lvl == "PELIGROSO" else "warn", f"La IP del primer salto público tiene reputación {lvl.lower()} (fuentes sin clave)")
+                except Exception:
+                    pass
+            data["enrich"] = en
+    weights = {"bad": 3, "warn": 1}
+    score = sum(weights.get(x["level"], 0) for x in sig)
+    verdict = "PROBABLE SUPLANTACIÓN / PHISHING" if score >= 3 else "SOSPECHOSO" if score >= 1 else "SIN SEÑALES TÉCNICAS"
+    data["score"], data["verdict"] = score, verdict
+    sig.sort(key=lambda x: {"bad": 0, "warn": 1, "info": 2, "ok": 3}.get(x["level"], 4))
+    sig.append(obs("info", "Análisis solo técnico: no evalúa el contenido ni los enlaces, y las cabeceras pueden falsificarse "
+                           "(solo son fiables las que añadió TU servidor de correo, las de arriba)."))
+    return {"type": "headers", "target": data["subject"] or addr or "(sin asunto)", "timestamp": now(),
+            "data": data, "observations": sig}
+
+
+def render_headers(r: Dict[str, Any]) -> str:
+    d = r["data"]
+    col = C.RED if d["score"] >= 3 else C.YELLOW if d["score"] >= 1 else C.GREEN
+    o = [hdr("📨 ANÁLISIS DE CABECERAS"), f"\n{C.CYAN}Veredicto: {col}{C.BOLD}{d['verdict']}{C.RESET}"
+                                          f"{C.GRAY}  (señales ponderadas: {d['score']}){C.RESET}"]
+    for k, lbl in (("subject", "Asunto"), ("date", "Fecha"), ("to", "Para"), ("message_id", "Message-ID"), ("mailer", "Cliente")):
+        if d.get(k):
+            o.append(kv(lbl, d[k]))
+    o.append(kv("De", f"{d['from_name']} <{d['from_addr']}>" if d["from_name"] else d["from_addr"]))
+    if d.get("reply_to"):
+        o.append(kv("Reply-To", d["reply_to"]))
+    if d.get("return_path"):
+        o.append(kv("Return-Path", d["return_path"]))
+    o.append(sec("Autenticación"))
+    for k in ("spf", "dkim", "dmarc"):
+        v = d["auth"].get(k)
+        c = C.GREEN if v == "pass" else C.RED if v in ("fail", "softfail", "permerror") else C.GRAY
+        o.append(f"{C.WHITE}  {k.upper():<6}{c}{v or 'sin dato'}{C.RESET}")
+    for s in d["dkim_signatures"]:
+        o.append(f"{C.GRAY}  firma DKIM: d={s['d']} s={s['s']} a={s['a']}{C.RESET}")
+    if d["hops"]:
+        o.append(sec("Ruta (de origen a destino)"))
+        for i, hp in enumerate(d["hops"], 1):
+            dl = f"  +{hp['delay_s']}s" if hp.get("delay_s") is not None else ""
+            ips = ", ".join(hp["ips"]) or "—"
+            o.append(f"{C.WHITE}  {i}. {hp['from'] or '?'} → {hp['by'] or '?'}{C.GRAY}  [{ips}]{dl}{C.RESET}")
+    if d.get("origin_ip"):
+        o.append(kv("\n  Primer salto público", d["origin_ip"]))
+    en = d.get("enrich", {}).get("origin")
+    if en:
+        o.append(kv("  Red del origen", f"AS{en.get('asn')} {en.get('org', '')} ({en.get('country')})"))
+    return "\n".join(o) + C.RESET
+
+
+def cmd_headers(args: argparse.Namespace) -> int:
+    try:
+        text = read_headers_input(getattr(args, "file", None))
+    except (OSError, ValueError) as e:
+        print(f"{C.RED}{e}{C.RESET}", file=sys.stderr)
+        return 2
+    if not getattr(args, "no_log", False):
+        audit("headers", "(cabeceras locales)")
+    res = analyze_headers(text, enrich=getattr(args, "enrich", False))
+    emit([res], args)
+    return 1 if "error" in res else 0
+
+
+_IPV4_RE = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\b")
+_IPV6_RE = re.compile(r"\b((?:[0-9A-Fa-f]{1,4}:){2})(?:[0-9A-Fa-f]{0,4}:){1,5}[0-9A-Fa-f]{0,4}\b")
+
+
+def redact_ips(o: Any) -> Any:
+    if isinstance(o, str):
+        return _IPV6_RE.sub(lambda m: m.group(1) + "x:x:x", _IPV4_RE.sub(lambda m: m.group(1) + ".x", o))
+    if isinstance(o, dict):
+        return {k: redact_ips(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [redact_ips(v) for v in o]
+    return o
+
+
+# ==========================================================
+# ANÁLISIS DE AMENAZAS: reputación de URL, dominio, IP y hash
+# Solo CONSULTAS de lectura a servicios públicos. LYRA nunca visita la
+# URL, no escanea puertos, no descarga muestras y no sube archivos.
+# ==========================================================
+CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def sanitize_obj(o: Any) -> Any:
+    """Quita caracteres de control (p. ej. secuencias ANSI) de datos no confiables antes de pintarlos en la terminal."""
+    if isinstance(o, str):
+        return CTRL_RE.sub("", o)
+    if isinstance(o, dict):
+        return {k: sanitize_obj(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [sanitize_obj(v) for v in o]
+    return o
+
+
+KEY_INFO = {
+    "VT_API_KEY": ("VirusTotal", "https://www.virustotal.com/gui/join-us"),
+    "GSB_API_KEY": ("Google Safe Browsing", "https://developers.google.com/safe-browsing/v4/get-started"),
+    "ABUSEIPDB_API_KEY": ("AbuseIPDB", "https://www.abuseipdb.com/register"),
+    "ABUSECH_API_KEY": ("abuse.ch (URLhaus, ThreatFox, MalwareBazaar)", "https://auth.abuse.ch/"),
+    "OTX_API_KEY": ("AlienVault OTX", "https://otx.alienvault.com/"),
+    "GREYNOISE_API_KEY": ("GreyNoise", "https://www.greynoise.io/"),
+}
+HASH_LEN = {32: "md5", 40: "sha1", 64: "sha256"}
+SHORTENERS = {"bit.ly", "t.co", "tinyurl.com", "goo.gl", "ow.ly", "is.gd", "cutt.ly", "rebrand.ly", "shorturl.at", "t.ly"}
+RISKY_TLDS = {"xyz", "top", "click", "work", "zip", "mov", "country", "gq", "tk", "ml", "cf", "ga", "rest", "support", "loan"}
+EXEC_EXT = (".exe", ".scr", ".js", ".vbs", ".jar", ".apk", ".msi", ".iso", ".img", ".lnk", ".hta", ".bat", ".cmd", ".ps1")
+LOGIN_WORDS = ("login", "signin", "verify", "account", "secure", "update", "password", "confirm", "wallet")
+WEAK_SOURCES = {"Heurística local de URL", "Edad del dominio (RDAP)", "Tor Project (nodos de salida)"}
+_STATE_ORDER = {"flagged": 0, "clean": 1, "unknown": 2, "error": 3, "skipped": 4}
+
+
+@dataclass
+class ThreatOpts:
+    submit: bool = False       # pedir a VirusTotal un análisis nuevo (VT visitará la URL)
+    yes: bool = False          # confirmación no interactiva del envío
+    local_only: bool = False   # solo fuentes que NO reciben la URL (heurística + feed local)
+    keyless: bool = False      # no usar fuentes con clave aunque estén configuradas
+    strip_query: bool = False  # quitar ?parámetros y #fragmento antes de consultar a terceros
+
+
+def opts_from_args(a: Any) -> ThreatOpts:
+    return ThreatOpts(submit=getattr(a, "submit", False), yes=getattr(a, "yes", False),
+                      local_only=getattr(a, "local_only", False), keyless=getattr(a, "keyless", False),
+                      strip_query=getattr(a, "strip_query", False))
+
+
+def refang(s: str) -> str:
+    s = re.sub(r"^hxxp", "http", s.strip(), flags=re.I)
+    for a, b in (("[.]", "."), ("(.)", "."), ("[:]", ":"), ("[://]", "://"), ("[at]", "@")):
+        s = s.replace(a, b)
+    return s
+
+
+def defang(s: str) -> str:
+    """Evita enlaces clicables accidentales a indicadores maliciosos."""
+    m = re.match(r"^(https?)://([^/?#]*)(.*)$", s, re.I | re.S)
+    if m:
+        return "hxxp" + m.group(1)[4:] + "://" + m.group(2).replace(".", "[.]") + m.group(3)
+    return s.replace(".", "[.]") if DOMAIN_RE.match(s) else s
+
+
+def registered_domain(host: str) -> str:
+    parts = host.lower().rstrip(".").split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def threat_kind(raw: str) -> Tuple[Optional[str], str]:
+    t = refang(raw)
+    if re.match(r"^https?://", t, re.I):
+        return "url", t
+    try:
+        ipaddress.ip_address(t.strip("[]"))
+        return "ip", t.strip("[]")
+    except ValueError:
+        pass
+    if re.fullmatch(r"[A-Fa-f0-9]{32}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", t):
+        return "hash", t.lower()
+    try:
+        if os.path.exists(t) and stat.S_ISREG(os.stat(t).st_mode):
+            return "file", t
+    except (OSError, ValueError):
+        pass
+    d = normalize_domain(t)
+    if DOMAIN_RE.match(d):
+        return "domain", d
+    return None, t
+
+
+def hash_file(path: str, limit: int = 4 * 1024 ** 3) -> Dict[str, Any]:
+    """Calcula los hashes en local (el archivo NUNCA se sube a ningún servicio)."""
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("No es un archivo regular")
+    if st.st_size > limit:
+        raise ValueError("Archivo demasiado grande (máx. 4 GB)")
+    h = {k: hashlib.new(k) for k in ("md5", "sha1", "sha256")}
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            for x in h.values():
+                x.update(chunk)
+    return {"name": os.path.basename(path), "size": st.st_size, **{k: v.hexdigest() for k, v in h.items()}}
+
+
+def http_post(url: str, data: Optional[Dict[str, str]] = None, json_body: Optional[Dict[str, Any]] = None,
+              headers: Optional[Dict[str, str]] = None, timeout: Tuple[int, int] = (5, 20),
+              max_bytes: int = 1_000_000) -> Resp:
+    s = requests.Session()
+    s.max_redirects = 5
+    s.headers.update(HEADERS)
+    if headers:
+        s.headers.update(headers)
+    try:
+        with s.post(url, data=data, json=json_body, timeout=timeout, allow_redirects=True, stream=True) as r:
+            buf = b""
+            for chunk in r.iter_content(8192):
+                buf += chunk
+                if len(buf) >= max_bytes:
+                    break
+            return Resp(r.status_code, r.url, buf.decode(r.encoding or "utf-8", errors="replace"))
+    except requests.exceptions.Timeout:
+        return Resp(0, url, "", "timeout")
+    except requests.RequestException:
+        return Resp(0, url, "", "other")
+    finally:
+        s.close()
+
+
+def _jload(r: Resp) -> Any:
+    try:
+        return json.loads(r.text)
+    except ValueError:
+        return None
+
+
+def S(source: str, access: str, state: str, summary: str, points: int = 0,
+      details: Optional[Dict[str, Any]] = None, hint: Optional[str] = None) -> Dict[str, Any]:
+    out = {"source": source, "access": access, "state": state, "summary": str(summary)[:240], "points": points,
+           "details": details or {}}
+    if hint:
+        out["hint"] = hint
+    return out
+
+
+def _skipped(source: str, env: str, access: str = "key") -> Dict[str, Any]:
+    return S(source, access, "skipped", f"sin clave: define {env}", hint=KEY_INFO[env][1])
+
+
+# ---------- VirusTotal (clave propia; la API gratuita permite ~4 consultas/min) ----------
+_VT_LOCK = threading.Lock()
+_VT_LAST = [0.0]
+
+
+def vt_wait() -> None:
+    gap = float(os.environ.get("VT_MIN_INTERVAL", "15.5"))
+    with _VT_LOCK:
+        wait = _VT_LAST[0] + gap - time.time()
+        if wait > 0:
+            print(f"{C.GRAY}  (VirusTotal gratuito: esperando {wait:.0f}s por su límite de 4 consultas/min){C.RESET}",
+                  file=sys.stderr)
+            time.sleep(wait)
+        _VT_LAST[0] = time.time()
+
+
+def vt_request(path: str, post: Optional[Dict[str, str]] = None) -> Resp:
+    vt_wait()
+    h = {"x-apikey": os.environ.get("VT_API_KEY", ""), "accept": "application/json"}
+    url = "https://www.virustotal.com/api/v3/" + path
+    if post is not None:
+        return http_post(url, data=post, headers=h, timeout=(6, 25))
+    return http_get(url, timeout=(6, 25), max_bytes=3_000_000, headers=h)
+
+
+def _vt_parse(attrs: Dict[str, Any], stats_key: str = "last_analysis_stats", res_key: str = "last_analysis_results"):
+    stats = attrs.get(stats_key) or {}
+    m, s_ = int(stats.get("malicious", 0) or 0), int(stats.get("suspicious", 0) or 0)
+    total = sum(int(stats.get(k, 0) or 0) for k in ("malicious", "suspicious", "harmless", "undetected"))
+    engines = sorted(f"{e}: {i.get('result') or i.get('category')}" for e, i in (attrs.get(res_key) or {}).items()
+                     if isinstance(i, dict) and i.get("category") in ("malicious", "suspicious"))[:12]
+    return m, s_, total, engines, stats
+
+
+def src_virustotal(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "VirusTotal"
+    if not os.environ.get("VT_API_KEY"):
+        return _skipped(name, "VT_API_KEY")
+    gui = {"url": "url", "ip": "ip-address", "domain": "domain", "hash": "file"}[kind]
+    if kind == "url":
+        ident = base64.urlsafe_b64encode(ind.encode()).decode().rstrip("=")
+        path = f"urls/{ident}"
+    else:
+        path = {"ip": f"ip_addresses/{ind}", "domain": f"domains/{ind}", "hash": f"files/{ind}"}[kind]
+    r = vt_request(path)
+    attrs: Dict[str, Any] = {}
+    stats_key, res_key, vid = "last_analysis_stats", "last_analysis_results", None
+    if r.status == 401 or r.status == 403:
+        return S(name, "key", "error", "clave de VirusTotal inválida o sin permiso")
+    if r.status == 429:
+        return S(name, "key", "error", "límite de la API de VirusTotal alcanzado: espera un minuto o revisa tu cuota")
+    if r.status == 404:
+        if kind == "url" and opts.submit:
+            sub = vt_request("urls", post={"url": ind})
+            j = _jload(sub) if sub.status == 200 else None
+            aid = (j or {}).get("data", {}).get("id")
+            if not aid:
+                return S(name, "key", "error", "no se pudo enviar la URL a VirusTotal")
+            for _ in range(4):
+                ra = vt_request(f"analyses/{aid}")
+                ja = _jload(ra) or {}
+                at = ja.get("data", {}).get("attributes", {})
+                if at.get("status") == "completed":
+                    attrs, stats_key, res_key = at, "stats", "results"
+                    vid = ident
+                    break
+            if not attrs:
+                return S(name, "key", "unknown", "análisis enviado pero aún en curso: repite la consulta en unos minutos")
+        else:
+            hint = "usa --submit para pedir un análisis nuevo (VirusTotal visitará la URL)" if kind == "url" else None
+            return S(name, "key", "unknown", "VirusTotal no tiene análisis de este indicador", hint=hint)
+    elif r.status == 200:
+        j = _jload(r) or {}
+        attrs = j.get("data", {}).get("attributes", {})
+        vid = j.get("data", {}).get("id")
+    else:
+        return S(name, "key", "error", f"respuesta inesperada (HTTP {r.status or r.error})")
+    m, s_, total, engines, stats = _vt_parse(attrs, stats_key, res_key)
+    points = min(60, 8 * m + 3 * s_)
+    link = f"https://www.virustotal.com/gui/{gui}/{vid or ind}"
+    details: Dict[str, Any] = {"stats": stats, "engines": engines, "link": link,
+                               "reputation": attrs.get("reputation"), "tags": (attrs.get("tags") or [])[:10]}
+    if kind == "ip":
+        details.update({"as_owner": attrs.get("as_owner"), "country": attrs.get("country")})
+    elif kind == "hash":
+        pc = (attrs.get("popular_threat_classification") or {}).get("suggested_threat_label")
+        details.update({"nombre": attrs.get("meaningful_name"), "tipo": attrs.get("type_description"),
+                        "etiqueta_amenaza": pc})
+    elif kind == "url":
+        details["http"] = attrs.get("last_http_response_code")
+    summary = f"{m} motor(es) lo marcan malicioso y {s_} sospechoso de {total}" if total else "sin resultados de motores"
+    state = "flagged" if (m + s_) >= 1 else ("clean" if total else "unknown")
+    return S(name, "key", state, summary, points, details)
+
+
+# ---------- Fuentes con clave gratuita ----------
+def src_gsb(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Google Safe Browsing"
+    key = os.environ.get("GSB_API_KEY")
+    if not key:
+        return _skipped(name, "GSB_API_KEY")
+    body = {"client": {"clientId": "lyra-pro", "clientVersion": __version__},
+            "threatInfo": {"threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE",
+                                           "POTENTIALLY_HARMFUL_APPLICATION"],
+                           "platformTypes": ["ANY_PLATFORM"], "threatEntryTypes": ["URL"],
+                           "threatEntries": [{"url": ind if kind == "url" else f"http://{ind}/"}]}}
+    r = http_post(f"https://safebrowsing.googleapis.com/v4/threatMatches:find?key={quote(key)}", json_body=body,
+                  timeout=(6, 15))
+    if r.status in (400, 403):
+        return S(name, "key", "error", "clave inválida o API no habilitada en tu proyecto de Google")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "key", "error", f"sin respuesta (HTTP {r.status or r.error})")
+    matches = j.get("matches") or []
+    if matches:
+        kinds = sorted({m.get("threatType", "?") for m in matches})
+        return S(name, "key", "flagged", f"listado por Google como: {', '.join(kinds)}", 60, {"tipos": kinds})
+    return S(name, "key", "clean", "no figura en las listas de Google Safe Browsing")
+
+
+def src_abuseipdb(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "AbuseIPDB"
+    key = os.environ.get("ABUSEIPDB_API_KEY")
+    if not key:
+        return _skipped(name, "ABUSEIPDB_API_KEY")
+    r = http_get(f"https://api.abuseipdb.com/api/v2/check?ipAddress={quote(ind)}&maxAgeInDays=90", timeout=(5, 15),
+                 headers={"Key": key, "Accept": "application/json"})
+    if r.status in (401, 403):
+        return S(name, "key", "error", "clave de AbuseIPDB inválida")
+    if r.status == 429:
+        return S(name, "key", "error", "límite diario de AbuseIPDB alcanzado")
+    d = (_jload(r) or {}).get("data") if r.status == 200 else None
+    if not d:
+        return S(name, "key", "error", f"sin respuesta (HTTP {r.status or r.error})")
+    score = int(d.get("abuseConfidenceScore", 0) or 0)
+    det = {"reportes_90d": d.get("totalReports"), "usuarios_distintos": d.get("numDistinctUsers"),
+           "ultimo_reporte": d.get("lastReportedAt"), "isp": d.get("isp"), "uso": d.get("usageType"),
+           "pais": d.get("countryCode"), "tor": d.get("isTor")}
+    if d.get("isWhitelisted"):
+        return S(name, "key", "clean", "IP en la lista blanca de AbuseIPDB", 0, det)
+    if score >= 25:
+        return S(name, "key", "flagged", f"confianza de abuso {score}% ({d.get('totalReports')} reportes en 90 días)",
+                 int(score * 0.6), det)
+    return S(name, "key", "clean", f"confianza de abuso {score}% ({d.get('totalReports')} reportes en 90 días)", 0, det)
+
+
+def _abusech(name: str, url: str, kind: str, ind: str, post: Optional[Dict[str, str]] = None,
+             body: Optional[Dict[str, Any]] = None):
+    key = os.environ.get("ABUSECH_API_KEY")
+    if not key:
+        return None, _skipped(name, "ABUSECH_API_KEY")
+    r = http_post(url, data=post, json_body=body, headers={"Auth-Key": key}, timeout=(6, 20))
+    if r.status in (401, 403):
+        return None, S(name, "key", "error", "clave de abuse.ch inválida")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return None, S(name, "key", "error", f"sin respuesta (HTTP {r.status or r.error})")
+    return j, None
+
+
+def src_urlhaus(kind: str, ind: str, opts: ThreatOpts) -> Optional[Dict[str, Any]]:
+    name = "URLhaus (abuse.ch)"
+    if kind == "hash" and len(ind) == 40:
+        return None
+    if kind == "url":
+        j, err = _abusech(name, "https://urlhaus-api.abuse.ch/v1/url/", kind, ind, post={"url": ind})
+    elif kind == "hash":
+        j, err = _abusech(name, "https://urlhaus-api.abuse.ch/v1/payload/", kind, ind,
+                          post={"md5_hash" if len(ind) == 32 else "sha256_hash": ind})
+    else:
+        j, err = _abusech(name, "https://urlhaus-api.abuse.ch/v1/host/", kind, ind, post={"host": ind})
+    if err:
+        return err
+    q = (j or {}).get("query_status")
+    if q in ("no_results", "hash_not_found", "invalid_host"):
+        return S(name, "key", "clean", "no figura en URLhaus")
+    if q != "ok":
+        return S(name, "key", "unknown", f"respuesta de URLhaus: {q}")
+    if kind == "url":
+        online = j.get("url_status") == "online"
+        return S(name, "key", "flagged", f"URL de distribución de malware ({'ACTIVA' if online else 'inactiva'}): "
+                 f"{j.get('threat')}", 55 if online else 35, {"estado": j.get("url_status"), "etiquetas": j.get("tags"),
+                                                              "alta": j.get("date_added")})
+    if kind == "hash":
+        return S(name, "key", "flagged", f"archivo malicioso conocido: {j.get('signature') or j.get('file_type')}", 55,
+                 {"tipo": j.get("file_type"), "primera_vez": j.get("firstseen")})
+    n, on = int(j.get("url_count", 0) or 0), int(j.get("urls_online", 0) or 0)
+    if n:
+        return S(name, "key", "flagged", f"{n} URLs de malware asociadas a este host ({on} activas)", 50 if on else 30)
+    return S(name, "key", "clean", "sin URLs de malware asociadas")
+
+
+def src_threatfox(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "ThreatFox (abuse.ch)"
+    j, err = _abusech(name, "https://threatfox-api.abuse.ch/api/v1/", kind, ind,
+                      body={"query": "search_ioc", "search_term": ind, "exact_match": True})
+    if err:
+        return err
+    if (j or {}).get("query_status") != "ok":
+        return S(name, "key", "clean", "no figura como IOC en ThreatFox")
+    data = j.get("data") or []
+    fam = sorted({str(d.get("malware_printable")) for d in data if isinstance(d, dict)})[:5]
+    conf = max([int(d.get("confidence_level", 0) or 0) for d in data if isinstance(d, dict)] or [0])
+    return S(name, "key", "flagged", f"IOC de malware conocido ({', '.join(fam)}), confianza {conf}%",
+             55 if conf >= 50 else 35, {"familias": fam, "confianza": conf})
+
+
+def src_malwarebazaar(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "MalwareBazaar (abuse.ch)"
+    j, err = _abusech(name, "https://mb-api.abuse.ch/api/v1/", kind, ind, post={"query": "get_info", "hash": ind})
+    if err:
+        return err
+    if (j or {}).get("query_status") != "ok":
+        return S(name, "key", "clean", "no figura en MalwareBazaar")
+    d = (j.get("data") or [{}])[0]
+    return S(name, "key", "flagged", f"muestra de malware conocida: {d.get('signature') or d.get('file_type')}", 55,
+             {"nombre": d.get("file_name"), "etiquetas": d.get("tags"), "primera_vez": d.get("first_seen")})
+
+
+# ---------- Fuentes con clave OPCIONAL (se intenta sin ella) ----------
+def src_greynoise(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "GreyNoise (comunidad)"
+    key = os.environ.get("GREYNOISE_API_KEY")
+    r = http_get(f"https://api.greynoise.io/v3/community/{quote(ind)}", timeout=(5, 12), headers={"key": key} if key else None)
+    if r.status in (401, 403, 429):
+        return S(name, "key?", "skipped", "requiere clave gratuita o límite alcanzado (GREYNOISE_API_KEY)",
+                 hint=KEY_INFO["GREYNOISE_API_KEY"][1])
+    if r.status == 404:
+        return S(name, "key?", "clean", "no observada escaneando Internet ni en la lista de servicios conocidos")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "key?", "unknown", "sin respuesta")
+    cls = j.get("classification")
+    det = {"clasificacion": cls, "noise": j.get("noise"), "riot": j.get("riot"), "nombre": j.get("name"),
+           "visto": j.get("last_seen"), "enlace": j.get("link")}
+    if cls == "malicious":
+        return S(name, "key?", "flagged", "clasificada como MALICIOSA (escaneo masivo hostil)", 35, det)
+    if j.get("riot") or cls == "benign":
+        return S(name, "key?", "clean", f"servicio legítimo conocido ({j.get('name') or 'benigno'})", 0, det)
+    return S(name, "key?", "clean" if not j.get("noise") else "unknown",
+             "observada escaneando Internet (sin clasificar)" if j.get("noise") else "sin actividad relevante", 5 if j.get("noise") else 0, det)
+
+
+def src_otx(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "AlienVault OTX"
+    key = os.environ.get("OTX_API_KEY")
+    itype = {"ip": "IPv6" if ":" in ind else "IPv4", "domain": "domain", "hash": "file"}[kind]
+    r = http_get(f"https://otx.alienvault.com/api/v1/indicators/{itype}/{quote(ind, safe='')}/general", timeout=(5, 15),
+                 headers={"X-OTX-API-KEY": key} if key else None)
+    if r.status in (401, 403):
+        return S(name, "key?", "skipped", "requiere clave gratuita (OTX_API_KEY)", hint=KEY_INFO["OTX_API_KEY"][1])
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "key?", "unknown", f"sin respuesta (HTTP {r.status or r.error})")
+    pi = j.get("pulse_info") or {}
+    n = int(pi.get("count", 0) or 0)
+    names = [str(p.get("name"))[:80] for p in (pi.get("pulses") or [])[:5] if isinstance(p, dict)]
+    if n:
+        return S(name, "key?", "flagged", f"mencionado en {n} pulso(s) de inteligencia (pueden ser meramente informativos)",
+                 min(20, 4 * n), {"pulsos": names})
+    return S(name, "key?", "clean", "sin pulsos de inteligencia asociados")
+
+
+# ---------- Fuentes SIN clave ----------
+def src_url_heuristics(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Heurística local de URL"
+    u = urlparse(ind)
+    host = (u.hostname or "").lower()
+    pts: List[Tuple[int, str]] = []
+    if "@" in u.netloc:
+        pts.append((15, "contiene 'usuario@' antes del host (truco clásico para disfrazar el destino real)"))
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}|\d{6,}|0x[0-9a-f]+", host):
+        pts.append((10, "el host es una IP en lugar de un dominio"))
+    if host.startswith("xn--") or ".xn--" in host or _scripts(host):
+        pts.append((12, "dominio con caracteres internacionales (posible homógrafo)"))
+    brand = lookalike_brand(host) if host else None
+    if brand:
+        pts.append((10, f"el dominio parece imitar a '{brand}'"))
+    if host in SHORTENERS or registered_domain(host) in SHORTENERS:
+        pts.append((5, "acortador de enlaces: oculta el destino"))
+    if host.rsplit(".", 1)[-1] in RISKY_TLDS:
+        pts.append((4, f"TLD .{host.rsplit('.', 1)[-1]} muy usado en abuso (señal débil)"))
+    if len(host.split(".")) >= 5:
+        pts.append((4, "muchos subdominios encadenados"))
+    if u.port and u.port not in (80, 443):
+        pts.append((4, f"puerto no estándar ({u.port})"))
+    path = u.path.lower()
+    if path.endswith(EXEC_EXT):
+        pts.append((8, "la URL apunta a un archivo ejecutable o de script"))
+    if u.scheme == "http" and any(w in path or w in host for w in LOGIN_WORDS):
+        pts.append((5, "página tipo login/verificación sin cifrado (http)"))
+    if len(ind) > 150:
+        pts.append((3, "URL muy larga"))
+    total = min(30, sum(p for p, _ in pts))
+    texts = [t for _, t in pts]
+    if total >= 8:
+        return S(name, "local", "flagged", f"{len(texts)} señal(es) estructural(es): " + "; ".join(texts[:3]), total,
+                 {"señales": texts})
+    return S(name, "local", "clean", ("señales débiles: " + "; ".join(texts)) if texts else "sin rarezas estructurales", total, {"señales": texts})
+
+
+def _openphish_feed() -> Optional[List[str]]:
+    lst = cache.get("openphish_feed")
+    if lst is None:
+        r = http_get("https://openphish.com/feed.txt", timeout=(6, 20), max_bytes=5_000_000)
+        if r.status != 200:
+            return None
+        lst = [x.strip() for x in r.text.splitlines() if x.strip().lower().startswith("http")]
+        cache.set("openphish_feed", lst, 3600)
+    return lst
+
+
+def src_openphish(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "OpenPhish (feed público)"
+    feed = _openphish_feed()
+    if feed is None:
+        return S(name, "keyless", "error", "no se pudo descargar el feed")
+    host = (urlparse(ind).hostname if kind == "url" else ind) or ""
+    norm = lambda x: x.strip().lower().rstrip("/")  # noqa: E731
+    if kind == "url" and any(norm(f) == norm(ind) for f in feed):
+        return S(name, "keyless", "flagged", "la URL figura en el feed de phishing activo", 55)
+    if host.lower() in {(urlparse(f).hostname or "").lower() for f in feed}:
+        return S(name, "keyless", "flagged", "otra URL del mismo host figura en el feed de phishing activo", 35)
+    return S(name, "keyless", "clean", f"no figura entre las {len(feed)} URLs de phishing del feed (comparación local)")
+
+
+def resolve_via(host: str, ns: str) -> Tuple[str, List[str]]:
+    r = dns.resolver.Resolver(configure=False)
+    r.nameservers, r.timeout, r.lifetime = [ns], 3, 5
+    try:
+        return "ok", [str(a) for a in r.resolve(host, "A")]
+    except dns.resolver.NXDOMAIN:
+        return "nxdomain", []
+    except dns.resolver.NoAnswer:
+        return "noanswer", []
+    except Exception:
+        return "error", []
+
+
+def src_dns_filters(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Filtros DNS anti-malware (Quad9, Cloudflare)"
+    if not HAS_DNS:
+        return S(name, "keyless", "skipped", "falta dnspython")
+    host = (urlparse(ind).hostname if kind == "url" else ind) or ""
+    base = resolve_via(host, "1.1.1.1")
+    if base[0] != "ok":
+        return S(name, "keyless", "unknown", "el dominio no resuelve con un resolvedor normal")
+    hits = []
+    if resolve_via(host, "9.9.9.9")[0] == "nxdomain":
+        hits.append("Quad9")
+    cf = resolve_via(host, "1.1.1.2")
+    if cf[0] == "ok" and cf[1] and set(cf[1]) <= {"0.0.0.0"}:
+        hits.append("Cloudflare Security")
+    if hits:
+        return S(name, "keyless", "flagged", f"bloqueado como amenaza por: {', '.join(hits)}", min(40, 25 * len(hits)),
+                 {"bloqueado_por": hits})
+    return S(name, "keyless", "clean", "ningún filtro lo bloquea")
+
+
+def src_domain_age(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Edad del dominio (RDAP)"
+    host = (urlparse(ind).hostname if kind == "url" else ind) or ""
+    if re.fullmatch(r"[\d.]+|[0-9a-f:]+", host or "x"):
+        return S(name, "keyless", "unknown", "el host es una IP")
+    rd = rdap_domain(registered_domain(host))
+    age = days_since((rd.get("events") or {}).get("registration"))
+    if age is None:
+        return S(name, "keyless", "unknown", "sin fecha de registro disponible")
+    if age < 30:
+        return S(name, "keyless", "flagged", f"dominio registrado hace solo {age} días (muy habitual en campañas de phishing)",
+                 15 if age < 7 else 10, {"dias": age})
+    return S(name, "keyless", "clean", f"dominio registrado hace {age} días", 0, {"dias": age})
+
+
+def src_urlscan(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "urlscan.io (escaneos públicos previos)"
+    host = (urlparse(ind).hostname if kind == "url" else ind) or ""
+    r = http_get(f"https://urlscan.io/api/v1/search/?q=domain:{quote(host)}&size=5", timeout=(5, 15))
+    if r.status == 429:
+        return S(name, "keyless", "error", "límite de consultas alcanzado")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "keyless", "unknown", f"sin respuesta (HTTP {r.status or r.error})")
+    res = j.get("results") or []
+    items = [{"fecha": (x.get("task") or {}).get("time"), "informe": x.get("result"),
+              "malicioso": ((x.get("verdicts") or {}).get("overall") or {}).get("malicious")} for x in res if isinstance(x, dict)]
+    bad = [i for i in items if i["malicioso"]]
+    if bad:
+        return S(name, "keyless", "flagged", f"{len(bad)} de {len(items)} escaneos públicos recientes lo marcaron malicioso", 40,
+                 {"escaneos": items})
+    return S(name, "keyless", "clean" if items else "unknown",
+             f"{len(items)} escaneos públicos previos (solo consulta, no se envía ningún escaneo)" if items else "sin escaneos públicos previos",
+             0, {"escaneos": items})
+
+
+def src_internetdb(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Shodan InternetDB"
+    r = http_get(f"https://internetdb.shodan.io/{quote(ind)}", timeout=(5, 12))
+    if r.status == 404:
+        return S(name, "keyless", "clean", "sin datos indexados para esta IP")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "keyless", "unknown", f"sin respuesta (HTTP {r.status or r.error})")
+    tags, vulns = j.get("tags") or [], j.get("vulns") or []
+    pts = (30 if set(tags) & {"malware", "compromised"} else 0) + (10 if "scanner" in tags else 0) + min(10, 2 * len(vulns))
+    det = {"puertos": j.get("ports"), "etiquetas": tags, "vulnerabilidades": vulns[:15], "hostnames": j.get("hostnames"),
+           "software": (j.get("cpes") or [])[:10]}
+    if pts >= 10:
+        bits = [t for t in tags if t in ("malware", "compromised", "scanner")] + ([f"{len(vulns)} CVE conocidos"] if vulns else [])
+        return S(name, "keyless", "flagged", "indexada con: " + ", ".join(bits), pts, det)
+    return S(name, "keyless", "clean", f"{len(j.get('ports') or [])} puertos indexados, etiquetas: {', '.join(tags) or 'ninguna'}", pts, det)
+
+
+def src_tor(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Tor Project (nodos de salida)"
+    v = is_tor_exit(ind)
+    if v is None:
+        return S(name, "keyless", "unknown", "no se pudo descargar la lista")
+    if v:
+        return S(name, "keyless", "flagged", "nodo de salida de Tor (anonimato; no implica malicia por sí solo)", 5)
+    return S(name, "keyless", "clean", "no es un nodo de salida de Tor")
+
+
+DNSBLS = [("Spamhaus ZEN", "zen.spamhaus.org"), ("SpamCop", "bl.spamcop.net"), ("DroneBL", "dnsbl.dronebl.org")]
+
+
+def dnsbl_check(ip: str, zone: str) -> Tuple[str, List[str]]:
+    q = ".".join(reversed(ip.split("."))) + "." + zone
+    r = _resolver()
+    try:
+        codes = [str(a) for a in r.resolve(q, "A")]
+    except dns.resolver.NXDOMAIN:
+        return "clean", []
+    except Exception:
+        return "inconclusive", []
+    if any(c.startswith("127.255.255.") for c in codes):
+        return "inconclusive", codes   # consulta rechazada (resolvedor público)
+    return "listed", codes
+
+
+def src_dnsbl(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "Listas DNSBL (spam/abuso)"
+    if not HAS_DNS:
+        return S(name, "keyless", "skipped", "falta dnspython")
+    if ":" in ind:
+        return S(name, "keyless", "unknown", "solo se consultan IPv4")
+    listed, inc = [], []
+    for label, zone in DNSBLS:
+        st, _ = dnsbl_check(ind, zone)
+        (listed if st == "listed" else inc if st == "inconclusive" else []).append(label)
+    if listed:
+        return S(name, "keyless", "flagged", f"listada en: {', '.join(listed)}", min(30, 15 * len(listed)), {"listas": listed})
+    if len(inc) == len(DNSBLS):
+        return S(name, "keyless", "unknown", "las listas no respondieron (muchas bloquean resolvedores públicos)")
+    return S(name, "keyless", "clean", f"no figura en {len(DNSBLS) - len(inc)} listas consultadas")
+
+
+def src_circl(kind: str, ind: str, opts: ThreatOpts) -> Dict[str, Any]:
+    name = "CIRCL hashlookup (ficheros conocidos)"
+    t = HASH_LEN[len(ind)]
+    r = http_get(f"https://hashlookup.circl.lu/lookup/{t}/{ind}", timeout=(5, 12))
+    if r.status == 404:
+        return S(name, "keyless", "unknown", "no figura en la base de ficheros conocidos (no implica que sea malicioso)")
+    j = _jload(r) if r.status == 200 else None
+    if j is None:
+        return S(name, "keyless", "unknown", f"sin respuesta (HTTP {r.status or r.error})")
+    return S(name, "keyless", "clean", f"archivo CONOCIDO en bases de ficheros legítimos: {j.get('FileName') or j.get('ProductName') or 'sin nombre'}",
+             -30, {"conocido_legitimo": True, "origen": j.get("source"), "producto": j.get("ProductName")})
+
+
+# (nombre, acceso, tipos, función, ¿recibe el indicador un tercero?)
+THREAT_SOURCES: List[Tuple[str, str, set, Any, bool]] = [
+    ("Heurística local de URL", "local", {"url"}, src_url_heuristics, False),
+    ("OpenPhish (feed público)", "keyless", {"url", "domain"}, src_openphish, False),
+    ("Filtros DNS anti-malware (Quad9, Cloudflare)", "keyless", {"url", "domain"}, src_dns_filters, True),
+    ("Edad del dominio (RDAP)", "keyless", {"url", "domain"}, src_domain_age, True),
+    ("urlscan.io (escaneos públicos previos)", "keyless", {"url", "domain"}, src_urlscan, True),
+    ("Shodan InternetDB", "keyless", {"ip"}, src_internetdb, True),
+    ("Tor Project (nodos de salida)", "keyless", {"ip"}, src_tor, False),
+    ("Listas DNSBL (spam/abuso)", "keyless", {"ip"}, src_dnsbl, True),
+    ("CIRCL hashlookup (ficheros conocidos)", "keyless", {"hash"}, src_circl, True),
+    ("GreyNoise (comunidad)", "key?", {"ip"}, src_greynoise, True),
+    ("AlienVault OTX", "key?", {"ip", "domain", "hash"}, src_otx, True),
+    ("VirusTotal", "key", {"url", "domain", "ip", "hash"}, src_virustotal, True),
+    ("Google Safe Browsing", "key", {"url", "domain"}, src_gsb, True),
+    ("URLhaus (abuse.ch)", "key", {"url", "domain", "ip", "hash"}, src_urlhaus, True),
+    ("ThreatFox (abuse.ch)", "key", {"url", "domain", "ip", "hash"}, src_threatfox, True),
+    ("MalwareBazaar (abuse.ch)", "key", {"hash"}, src_malwarebazaar, True),
+    ("AbuseIPDB", "key", {"ip"}, src_abuseipdb, True),
+]
+_KEY_FOR = {"VirusTotal": "VT_API_KEY", "Google Safe Browsing": "GSB_API_KEY", "URLhaus (abuse.ch)": "ABUSECH_API_KEY",
+            "ThreatFox (abuse.ch)": "ABUSECH_API_KEY", "MalwareBazaar (abuse.ch)": "ABUSECH_API_KEY",
+            "AbuseIPDB": "ABUSEIPDB_API_KEY"}
+
+
+def threat_aggregate(results: List[Dict[str, Any]]) -> Tuple[int, str]:
+    score = max(0, min(100, sum(r["points"] for r in results if r["state"] in ("flagged", "clean"))))
+    flagged = [r for r in results if r["state"] == "flagged"]
+    indep = [r for r in flagged if r["source"] not in WEAK_SOURCES]
+    vt = next((r for r in flagged if r["source"] == "VirusTotal"), None)
+    strong = bool(vt and (vt["details"].get("stats") or {}).get("malicious", 0) >= 5) or any(
+        r["source"] in ("Google Safe Browsing", "URLhaus (abuse.ch)", "ThreatFox (abuse.ch)", "MalwareBazaar (abuse.ch)")
+        for r in flagged)
+    known = any(r["state"] == "clean" and r["details"].get("conocido_legitimo") for r in results)
+    if strong or (len(indep) >= 2 and score >= 40):
+        return score, "PELIGROSO"
+    if score >= 25:
+        return score, "SOSPECHOSO"
+    if known and not flagged:
+        return score, "CONOCIDO (legítimo)"
+    return score, "BAJO" if score >= 10 else "SIN SEÑALES"
+
+
+def run_threat(target: str, opts: Optional[ThreatOpts] = None) -> Dict[str, Any]:
+    opts = opts or ThreatOpts()
+    kind, ind = threat_kind(target)
+    shown = defang(target.strip())[:200]
+    if kind is None:
+        return {"type": "threat", "target": shown, "error": "No reconozco el objetivo: usa una URL (http/https), IP, dominio, hash MD5/SHA1/SHA256 o la ruta de un archivo"}
+    file_info = None
+    if kind == "file":
+        try:
+            file_info = hash_file(ind)
+        except (OSError, ValueError) as e:
+            return {"type": "threat", "target": shown, "error": f"No se pudo leer el archivo: {e}"}
+        kind, ind = "hash", file_info["sha256"]
+    if kind == "url":
+        u = urlparse(ind)
+        if not u.hostname or len(ind) > 2048:
+            return {"type": "threat", "target": shown, "error": "URL inválida o demasiado larga"}
+        if opts.strip_query and (u.query or u.fragment):
+            ind = urlunparse((u.scheme, u.netloc, u.path, u.params, "", ""))
+    if opts.local_only and kind != "url":
+        return {"type": "threat", "target": shown, "error": "--local-only solo aplica a URLs (para el resto hace falta consultar servicios externos)"}
+    if opts.submit and kind == "url" and not opts.yes:
+        if sys.stdin.isatty():
+            print(f"{C.YELLOW}⚠️  --submit: VirusTotal VISITARÁ la URL y el análisis será visible para su comunidad.{C.RESET}")
+            opts.submit = input("¿Continuar? [s/N]: ").strip().lower() == "s"
+        else:
+            opts.submit = False
+    key = hashlib.sha256(_canon([kind, ind, sorted(k for k in KEY_INFO if os.environ.get(k)), opts.local_only,
+                                 opts.keyless]).encode()).hexdigest()[:24]
+    cached = cache.get(f"threat_v1_{key}") if not opts.submit else None
+    if cached:
+        return cached
+    todo = [s for s in THREAT_SOURCES if kind in s[2]]
+    results: List[Dict[str, Any]] = []
+    runnable = []
+    for name, access, _, fn, external in todo:
+        if opts.local_only and external:
+            continue
+        if opts.keyless and access == "key":
+            results.append(S(name, access, "skipped", "omitido por --keyless"))
+            continue
+        runnable.append((name, access, fn))
+
+    def call(item: Tuple[str, str, Any]) -> Optional[Dict[str, Any]]:
+        name, access, fn = item
+        try:
+            return fn(kind, ind, opts)
+        except Exception as e:  # una fuente caída nunca debe tumbar el análisis
+            return S(name, access, "error", f"fallo inesperado ({type(e).__name__})")
+
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        results += [r for r in ex.map(call, runnable) if r]
+    results = [sanitize_obj(r) for r in results]
+    results.sort(key=lambda r: (_STATE_ORDER.get(r["state"], 9), r["source"]))
+    score, level = threat_aggregate(results)
+    sent = [r["source"] for r in results if r["state"] in ("flagged", "clean", "unknown", "error")
+            and any(s[0] == r["source"] and s[4] for s in THREAT_SOURCES)]
+    o: List[Dict[str, str]] = []
+    for r in results:
+        if r["state"] == "flagged":
+            o.append(obs("bad" if r["points"] >= 30 else "warn", f"{r['source']}: {r['summary']}"))
+    clean = [r["source"] for r in results if r["state"] == "clean"]
+    if clean:
+        o.append(obs("ok", f"Sin hallazgos en {len(clean)} fuente(s): {', '.join(clean)}"))
+    skipped = [r for r in results if r["state"] == "skipped" and "clave" in r["summary"]]
+    if skipped:
+        o.append(obs("info", "Más cobertura gratis con tu propia clave: " + "; ".join(
+            f"{r['source']} → {_KEY_FOR.get(r['source'], '')}".strip(" →") for r in skipped)))
+    if kind == "url" and urlparse(ind).query and not opts.strip_query and not opts.local_only:
+        o.append(obs("warn", "La URL lleva parámetros (¿tokens o datos personales?) y se envió tal cual a las fuentes externas. "
+                             "Usa --strip-query o --local-only la próxima vez."))
+    if sent:
+        o.append(obs("info", f"Indicador consultado en: {', '.join(sent)}. LYRA no visita la URL ni sube archivos."))
+    o.append(obs("info", "Que ninguna fuente lo marque NO garantiza que sea seguro; un solo motor que marca (1-2 de ~70) suele ser un falso positivo."))
+    data: Dict[str, Any] = {"kind": kind, "indicator": defang(ind), "score": score, "level": level, "sources": results}
+    if file_info:
+        data["file"] = file_info
+    res = {"type": "threat", "target": shown if not file_info else file_info["name"], "timestamp": now(),
+           "data": data, "observations": o}
+    if not opts.submit:
+        cache.set(f"threat_v1_{key}", res, 3600)
+    return res
+
+
+def render_threat(r: Dict[str, Any]) -> str:
+    d = r["data"]
+    col = {"PELIGROSO": C.RED, "SOSPECHOSO": C.ORANGE, "BAJO": C.YELLOW}.get(d["level"], C.GREEN)
+    sc = d["score"]
+    bar = "█" * (sc // 5) + "░" * (20 - sc // 5)
+    o = [hdr("🦠 ANÁLISIS DE AMENAZAS"), kv("Objetivo", f"{d['indicator']}  ({d['kind']})"),
+         f"\n{C.CYAN}Veredicto: {col}{C.BOLD}{d['level']}{C.RESET}  {col}{bar} {sc}/100{C.RESET}"]
+    if d.get("file"):
+        f = d["file"]
+        o += [kv("Archivo", f"{f['name']} ({f['size']} bytes) · calculado en local, NO subido"),
+              kv("SHA-256", f["sha256"])]
+    o.append(sec("Fuentes"))
+    icon = {"flagged": "🔴", "clean": "🟢", "unknown": "⚪", "error": "⚠️ ", "skipped": "⏭️ "}
+    acc = {"keyless": "🔓", "local": "🏠", "key": "🔑", "key?": "🔑?"}
+    for s in d["sources"]:
+        c = C.RED if s["state"] == "flagged" else C.GRAY if s["state"] in ("skipped", "unknown") else C.WHITE
+        o.append(f"{c}  {icon.get(s['state'], '•')} {s['source']} {acc.get(s['access'], '')}{C.RESET}")
+        o.append(f"{C.GRAY}       {s['summary']}{C.RESET}")
+        det = s["details"]
+        for e in (det.get("engines") or [])[:8]:
+            o.append(f"{C.GRAY}         · {e}{C.RESET}")
+        if det.get("link"):
+            o.append(f"{C.GRAY}         ↗ {det['link']}{C.RESET}")
+        if s["state"] == "skipped" and s.get("hint"):
+            o.append(f"{C.GRAY}         clave gratuita: {s['hint']}{C.RESET}")
+    o.append(f"\n{C.GRAY}🔓 sin clave · 🏠 local · 🔑 con tu clave gratuita · 🔑? clave opcional{C.RESET}")
+    return "\n".join(o) + C.RESET
+
+
+def redact_urls(o: Any) -> Any:
+    if isinstance(o, str):
+        return re.sub(r"((?:hxxp|http)s?://[^\s?#\"']+)[?#][^\s\"']*", r"\1?…", o)
+    if isinstance(o, dict):
+        return {k: redact_urls(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [redact_urls(v) for v in o]
+    return o
+
+
+def cmd_scan(args: argparse.Namespace, targets: List[str]) -> int:
+    opts = opts_from_args(args)
+    results = []
+    for t in targets:
+        k, ind = threat_kind(t)
+        if not getattr(args, "no_log", False):
+            audit(f"scan:{k or '?'}", (urlparse(ind).hostname or "") if k == "url" else (os.path.basename(ind) if k == "file" else ind))
+        print(f"{C.GRAY}Analizando {defang(t)[:80]}...{C.RESET}", file=sys.stderr)
+        results.append(run_threat(t, ThreatOpts(**vars(opts))))
+    emit(results, args)
+    return 1 if any("error" in r for r in results) else 0
+
+
+# ==========================================================
 # MENÚ INTERACTIVO
 # ==========================================================
 def default_args(**kw: Any) -> argparse.Namespace:
@@ -2676,6 +3874,7 @@ def banner() -> None:
     sh = "✅" if tracker.sherlock else "❌"
     hb = "✅" if os.environ.get("HIBP_API_KEY") else "➖"
     sd = "✅" if os.environ.get("SHODAN_API_KEY") else "➖"
+    vt = "✅" if os.environ.get("VT_API_KEY") else "➖"
     print(f"""
 {C.ORANGE}   ██╗  ██╗   ██╗██████╗  █████╗
    ██║  ╚██╗ ██╔╝██╔══██╗██╔══██╗
@@ -2686,7 +3885,7 @@ def banner() -> None:
 {C.CYAN}          ✧  L Y R A  P R O  v{__version__}  ✧{C.RESET}
 {C.YELLOW}      🔍 OSINT pasivo · fuentes públicas · uso ético{C.RESET}
 {C.WHITE}      📊 {len(SITES)} sitios (motor LYRA con calibración)
-      {mg} Maigret   {sh} Sherlock   {hb} HIBP   {sd} Shodan{C.RESET}
+      {mg} Maigret   {sh} Sherlock   {hb} HIBP   {sd} Shodan   {vt} VirusTotal{C.RESET}
 {C.GRAY}      Sin login · sin mensajes · sin sondeo SMTP · informes HTML/MD{C.RESET}
 {C.CYAN}      🕸️ grafo con confianza · 🛡️ auditoría · 🔏 casos sellados · 👁️ watch{C.RESET}""")
 
@@ -2703,6 +3902,8 @@ def interactive() -> None:
              ("16", "🕸️  Correlación con grafo (confianza)", "correlate"),
              ("17", "🛡️  Auditoría de MI exposición", "exposure"),
              ("18", "📁 Casos sellados y watch (ayuda)", "cases"),
+             ("19", "📨 Analizar cabeceras de un email (local)", "headers"),
+             ("20", "🦠 Analizar URL/IP/dominio/hash (VirusTotal y más)", "scan"),
              ("0", "🚪 Salir", "exit")]
     while True:
         os.system("cls" if os.name == "nt" else "clear")
@@ -2739,6 +3940,21 @@ def interactive() -> None:
                 a.domain, a.phone, a.ip = lst("Tus dominios (coma): "), lst("Tus teléfonos (coma): "), []
                 a.output = input("Guardar informe (ej. exposicion.html) o Enter: ").strip() or None
                 cmd_exposure(a)
+            elif action == "headers":
+                a = default_args()
+                a.file = input("Ruta del archivo .eml/.txt (Enter para pegar las cabeceras): ").strip() or None
+                a.enrich = input("¿Consultar DNS públicos del remitente? [s/N]: ").strip().lower() == "s"
+                a.redact = input("¿Enmascarar emails e IPs en la salida? [s/N]: ").strip().lower() == "s"
+                cmd_headers(a)
+            elif action == "scan":
+                tg = [x.strip() for x in input("URL, IP, dominio, hash o ruta de archivo (coma para varios): ").split(",") if x.strip()]
+                if tg:
+                    a = default_args()
+                    a.local_only = input("¿Solo análisis local, sin enviar la URL a terceros? [s/N]: ").strip().lower() == "s"
+                    if not a.local_only:
+                        a.strip_query = input("¿Quitar ?parámetros de la URL antes de consultar? [S/n]: ").strip().lower() != "n"
+                    a.output = input("Guardar informe (ej. amenaza.html) o Enter: ").strip() or None
+                    cmd_scan(a, tg)
             elif action == "cases":
                 print(f"{C.CYAN}Los casos se gestionan por línea de comandos:{C.RESET}\n"
                       "  python lyra_pro.py case new MICASO --purpose authorized\n"
@@ -2822,13 +4038,23 @@ def build_parser() -> argparse.ArgumentParser:
     cs.add_argument("name", nargs="?")
     cs.add_argument("target", nargs="?")
     cs.add_argument("--ttl-days", type=int, default=90, help="caducidad del caso en días (0 = nunca)")
-    cs.add_argument("--type", default="auto", choices=["auto", "email", "phone", "domain", "ip", "username"])
+    cs.add_argument("--type", default="auto", choices=["auto", "email", "phone", "domain", "ip", "username", "threat"])
     cs.add_argument("--breaches", action="store_true")
     cs.add_argument("--yes", action="store_true", help="confirmar borrado")
     wt = sub.add_parser("watch", parents=[common], help="volver a ejecutar un caso y mostrar solo lo que cambió")
     wt.add_argument("name")
     wt.add_argument("--every", type=int, default=0, help="repetir cada N minutos (0 = una vez)")
     wt.add_argument("--breaches", action="store_true")
+    hd = sub.add_parser("headers", parents=[common], help="analizar cabeceras de un email (local; no lee el cuerpo)")
+    hd.add_argument("file", nargs="?", help="archivo .eml/.txt con las cabeceras, o '-' para stdin")
+    hd.add_argument("--enrich", action="store_true", help="consultar DNS públicos del remitente y la red del origen")
+    sc = sub.add_parser("scan", parents=[common], help="reputación/infección de URL, IP, dominio, hash o archivo (VirusTotal y más)")
+    sc.add_argument("target", nargs="*", help="URL (http/https, admite hxxp://x[.]com), IP, dominio, hash o ruta de archivo")
+    sc.add_argument("--local-only", action="store_true", help="solo análisis local: no envía la URL a ningún tercero")
+    sc.add_argument("--keyless", action="store_true", help="no usar fuentes con clave aunque estén configuradas")
+    sc.add_argument("--strip-query", action="store_true", help="quitar ?parámetros y #fragmento antes de consultar a terceros")
+    sc.add_argument("--submit", action="store_true", help="pedir a VirusTotal un análisis nuevo de la URL (VT visitará la URL)")
+    sc.add_argument("--yes", action="store_true", help="confirmar --submit sin preguntar")
     ins = sub.add_parser("install", help="instalar Maigret/Sherlock en un venv aislado")
     ins.add_argument("which", nargs="?", choices=["maigret", "sherlock", "all"], default="all")
     ca = sub.add_parser("cache", help="gestionar caché")
@@ -2863,6 +4089,20 @@ def main() -> int:
         if args.cmd == "history":
             show_history(args.n, args.clear)
             return 0
+        if args.cmd == "headers":
+            return cmd_headers(args)
+        if args.cmd == "scan":
+            tg = list(args.target or [])
+            if args.file:
+                try:
+                    tg += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines()
+                           if ln.strip() and not ln.startswith("#")]
+                except OSError as e:
+                    print(f"{C.RED}No se pudo leer {args.file}: {e}{C.RESET}", file=sys.stderr)
+                    return 2
+            if not tg:
+                parser.error("indica una URL, IP, dominio, hash o archivo (o usa -f lista.txt)")
+            return cmd_scan(args, tg)
         if args.cmd == "case":
             return cmd_case(args)
         if args.cmd == "watch":
