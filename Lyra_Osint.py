@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==========================================================
-# LYRA PRO v3.1 - OSINT PASIVO DE FUENTES PÚBLICAS
+# LYRA PRO v3.2 - OSINT PASIVO DE FUENTES PÚBLICAS
 # By: Condor2026
 # ----------------------------------------------------------
 # Solo consulta información pública (DNS, RDAP, logs de
@@ -20,6 +20,10 @@
 #   python lyra_pro.py dorks  <objetivo>
 #   python lyra_pro.py variants "Nombre Apellido" [--plain]
 #   python lyra_pro.py doctor | history | menu
+#   python lyra_pro.py correlate a@b.com @alias dominio.com --purpose own -o grafo.html
+#   python lyra_pro.py exposure --email a@b.com --user alias --domain mio.com --purpose own
+#   python lyra_pro.py case new NOMBRE --purpose authorized | add | verify | graph | report | purge
+#   python lyra_pro.py watch NOMBRE [--every 60]
 #   python lyra_pro.py install [maigret|sherlock|all]
 #   python lyra_pro.py cache clear
 # Opciones comunes: --json  -o informe.html|.md|.json|.txt  -f LISTA.txt  --no-color  --no-log
@@ -30,12 +34,15 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import hashlib
+import heapq
 import html as html_lib
 import ipaddress
 import json
+import math
 import os
 import random
 import re
+import secrets
 import shutil
 import sqlite3
 import string
@@ -47,7 +54,7 @@ import time
 import unicodedata
 import venv
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
@@ -73,7 +80,7 @@ try:
 except ImportError:
     HAS_PHONE = False
 
-__version__ = "3.1"
+__version__ = "3.2"
 
 # ==========================================================
 # CONFIGURACIÓN Y RUTAS (en ~/.lyra, no en el directorio actual)
@@ -1320,7 +1327,8 @@ def render(r: Dict[str, Any]) -> str:
     if "error" in r:
         return f"\n{C.RED}❌ [{r.get('target', '')}] {r['error']}{C.RESET}"
     fn = {"email": render_email, "phone": render_phone, "domain": render_domain, "ip": render_ip,
-          "username": render_user, "dorks": render_dorks, "variants": render_variants}.get(str(r.get("type")))
+          "username": render_user, "dorks": render_dorks, "variants": render_variants,
+          "graph": render_graph, "exposure": render_exposure}.get(str(r.get("type")))
     if not fn:
         return json.dumps(r, indent=2, ensure_ascii=False, default=str)
     return fn(r) + "\n" + obs_block(r)
@@ -1712,6 +1720,8 @@ def execute(kind: str, target: str, a: argparse.Namespace) -> List[Dict[str, Any
 
 
 def emit(results: List[Dict[str, Any]], a: argparse.Namespace) -> None:
+    if getattr(a, "redact", False):
+        results = [redact_obj(r) for r in results]
     as_json = getattr(a, "json", False)
     if as_json:
         text = json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2, default=str)
@@ -1740,11 +1750,923 @@ def emit(results: List[Dict[str, Any]], a: argparse.Namespace) -> None:
 
 
 # ==========================================================
+# ÉTICA INTEGRADA: finalidad declarada, minimización, redacción
+# ==========================================================
+PURPOSES = {
+    "own": "Investigo MIS PROPIOS datos o los de mi organización",
+    "authorized": "Tengo AUTORIZACIÓN del titular de los datos",
+    "research": "Investigación periodística o de seguridad documentada y proporcionada",
+}
+EMAIL_ANY = re.compile(r"[A-Za-z0-9._%+'\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+PHONE_ANY = re.compile(r"\+\d[\d\s().\-]{6,}\d")
+
+
+def require_purpose(args: argparse.Namespace, allowed: Optional[List[str]] = None) -> Optional[str]:
+    """Obliga a declarar la finalidad antes de correlacionar datos de personas. Se guarda en el historial."""
+    allowed = allowed or list(PURPOSES)
+    p = getattr(args, "purpose", None)
+    if p not in allowed:
+        if p:
+            print(f"{C.RED}Para este comando la finalidad debe ser: {', '.join(allowed)}{C.RESET}", file=sys.stderr)
+            return None
+        if not sys.stdin.isatty():
+            print(f"{C.RED}Indica la finalidad con --purpose {'|'.join(allowed)}{C.RESET}", file=sys.stderr)
+            return None
+        print(f"\n{C.CYAN}{C.BOLD}Declara la finalidad de esta investigación:{C.RESET}")
+        opts = [k for k in PURPOSES if k in allowed]
+        for i, k in enumerate(opts, 1):
+            print(f"  {C.ORANGE}[{i}]{C.RESET} {PURPOSES[k]}")
+        ch = input(f"{C.ORANGE}Elige (Enter cancela): {C.RESET}").strip()
+        if not ch.isdigit() or not 1 <= int(ch) <= len(opts):
+            return None
+        p = opts[int(ch) - 1]
+    if not getattr(args, "no_log", False):
+        audit(f"purpose:{p}", getattr(args, "case_name", "") or "sesión")
+    return p
+
+
+def redact_text(s: str) -> str:
+    def m_email(m: "re.Match[str]") -> str:
+        local, dom = m.group(0).split("@", 1)
+        parts = dom.split(".")
+        return f"{local[:1]}***@{parts[0][:1]}***.{parts[-1]}"
+
+    def m_phone(m: "re.Match[str]") -> str:
+        d = re.sub(r"\D", "", m.group(0))
+        return f"+{d[:2]}{'*' * max(0, len(d) - 4)}{d[-2:]}"
+
+    return PHONE_ANY.sub(m_phone, EMAIL_ANY.sub(m_email, s))
+
+
+def redact_obj(o: Any) -> Any:
+    if isinstance(o, str):
+        return redact_text(o)
+    if isinstance(o, dict):
+        return {k: redact_obj(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [redact_obj(v) for v in o]
+    return o
+
+
+def mask_handle(s: str) -> str:
+    if len(s) <= 3:
+        return s[:1] + "**"
+    return s[:2] + "*" * min(6, len(s) - 2)
+
+
+# ==========================================================
+# GRAFO DE CORRELACIÓN CON NIVEL DE CONFIANZA
+# ==========================================================
+def norm_url(u: str) -> str:
+    u = re.sub(r"^https?://(www\.)?", "", (u or "").strip().lower())
+    u = u.split("?")[0].split("#")[0].rstrip("/")
+    return "x.com/" + u[len("twitter.com/"):] if u.startswith("twitter.com/") else u
+
+
+def conf_label(c: float) -> str:
+    return "alta" if c >= 0.85 else "media" if c >= 0.6 else "baja" if c >= 0.3 else "muy baja (hipótesis)"
+
+
+def conf_color(c: float) -> str:
+    return C.GREEN if c >= 0.85 else C.CYAN if c >= 0.6 else C.YELLOW if c >= 0.3 else C.GRAY
+
+
+class Graph:
+    """Nodos + vínculos dirigidos (descubierto desde → descubierto). Cada vínculo acumula evidencias independientes
+    que se combinan con 'noisy-OR': conf = 1 - Π(1 - conf_i)."""
+
+    def __init__(self) -> None:
+        self.nodes: Dict[str, Dict[str, Any]] = {}
+        self.edges: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def node(self, kind: str, label: str, key: Optional[str] = None, url: Optional[str] = None) -> str:
+        nid = f"{kind}:{(key or label).lower()}"
+        if nid not in self.nodes:
+            self.nodes[nid] = {"id": nid, "type": kind, "label": label, "url": url}
+        elif url and not self.nodes[nid].get("url"):
+            self.nodes[nid]["url"] = url
+        return nid
+
+    def edge(self, s: str, t: str, text: str, conf: float) -> None:
+        if s == t:
+            return
+        e = self.edges.setdefault((s, t), {"source": s, "target": t, "evidence": [], "conf": 0.0})
+        if not any(x["text"] == text for x in e["evidence"]):
+            e["evidence"].append({"text": text, "conf": conf})
+        p = 1.0
+        for x in e["evidence"]:
+            p *= 1 - x["conf"]
+        e["conf"] = round(1 - p, 4)
+
+
+def _g_email(g: Graph, r: Dict[str, Any]) -> str:
+    d, addr = r["data"], r["target"]
+    e = g.node("email", addr)
+    g.edge(e, g.node("domain", d["domain"]), "Dominio del email (estructura)", 1.0)
+    grav = d["gravatar"]
+    if grav.get("found"):
+        gv = g.node("profile", f"Gravatar{' · ' + grav['display_name'] if grav.get('display_name') else ''}",
+                    key=f"gravatar:{addr}")
+        g.edge(e, gv, "Perfil Gravatar asociado al hash de este email", 0.95)
+        for acc in grav.get("accounts", []):
+            if acc.get("url"):
+                p = g.node("profile", str(acc.get("name") or "perfil").capitalize(), key=norm_url(acc["url"]), url=acc["url"])
+                g.edge(gv, p, "Cuenta enlazada por el propio titular en su Gravatar", 0.85)
+    for u in d["github"].get("users", []):
+        p = g.node("profile", "GitHub", key=norm_url(u["url"]), url=u["url"])
+        g.edge(e, p, "Email público en el perfil de GitHub", 0.95)
+        g.edge(e, g.node("username", u["login"]), "Login de GitHub vinculado a este email", 0.95)
+    if d["pgp"].get("found"):
+        g.edge(e, g.node("other", "Clave PGP", key=f"pgp:{addr}"), "Clave PGP verificada para este email", 0.95)
+    for c in d["username_candidates"]:
+        g.edge(e, g.node("username", c), "Derivado de la parte local del email (hipótesis)", 0.30)
+    for b in (d.get("breaches") or {}).get("breaches", []) or []:
+        g.edge(e, g.node("other", f"Brecha: {b['name']}", key=f"breach:{b['name']}"),
+               "Aparece en una brecha conocida (HIBP)", 1.0)
+    if r.get("pivot"):
+        _g_user(g, r["pivot"])
+    return e
+
+
+def _g_user(g: Graph, r: Dict[str, Any]) -> Optional[str]:
+    if "error" in r:
+        return None
+    u = g.node("username", r["target"])
+    for lst, conf, txt in (("found", 0.50, "Mismo username en {s} (puede ser un homónimo)"),
+                           ("possible", 0.20, "Posible mismo username en {s} (sin confirmar)")):
+        for p in r.get(lst) or []:
+            n = g.node("profile", p["name"], key=norm_url(p["url"]), url=p["url"])
+            g.edge(u, n, txt.format(s=p["name"]), conf)
+    return u
+
+
+def _g_domain(g: Graph, r: Dict[str, Any]) -> str:
+    d, dom = r["data"], g.node("domain", r["target"])
+    for h in d.get("hosting", []):
+        ip = g.node("ip", h["ip"])
+        g.edge(dom, ip, "Registro DNS A/AAAA", 1.0)
+        if h.get("asn"):
+            g.edge(ip, g.node("asn", f"AS{h['asn']} {h.get('org', '')}".strip(), key=f"as{h['asn']}"),
+                   "Anuncio BGP (Team Cymru)", 1.0)
+    for s in d.get("tech", []):
+        g.edge(dom, g.node("service", s), "Huella DNS (NS/SPF/TXT)", 0.90)
+    reg = d["rdap"].get("registrar")
+    if reg:
+        g.edge(dom, g.node("other", reg, key=f"registrar:{reg}"), "Registrador según RDAP", 1.0)
+    for sd in ((d.get("subdomains") or {}).get("subdomains") or [])[:25]:
+        if sd != r["target"]:
+            g.edge(dom, g.node("domain", sd), "Visto en un certificado público (CT)", 0.95)
+    return dom
+
+
+def _g_ip(g: Graph, r: Dict[str, Any]) -> str:
+    d, ip = r["data"], g.node("ip", r["target"])
+    a = d.get("asn") or {}
+    if a.get("asn"):
+        g.edge(ip, g.node("asn", f"AS{a['asn']} {a.get('org', '')}".strip(), key=f"as{a['asn']}"),
+               "Anuncio BGP (Team Cymru)", 1.0)
+    for h in d.get("reverse_dns", []):
+        g.edge(ip, g.node("domain", h), "DNS inverso (PTR)", 0.9)
+    return ip
+
+
+def _g_phone(g: Graph, r: Dict[str, Any]) -> str:
+    d, ph = r["data"], g.node("phone", r["data"]["e164"])
+    g.edge(ph, g.node("other", d.get("country_name") or d["region"], key=f"country:{d['region']}"),
+           "Prefijo internacional", 1.0)
+    return ph
+
+
+def build_graph(results: List[Dict[str, Any]]) -> Tuple[Graph, List[str]]:
+    g, seeds = Graph(), []
+    fn = {"email": _g_email, "username": _g_user, "domain": _g_domain, "ip": _g_ip, "phone": _g_phone}
+    for r in results:
+        if "error" in r or r.get("type") not in fn:
+            continue
+        s = fn[r["type"]](g, r)
+        if s and s not in seeds:
+            seeds.append(s)
+    return g, seeds
+
+
+def compute_conf(g: Graph, seeds: List[str]) -> Dict[str, float]:
+    conf = {n: 0.0 for n in g.nodes}
+    for s in seeds:
+        conf[s] = 1.0
+    inc: Dict[str, List[Tuple[str, float]]] = {}
+    for (s, t), e in g.edges.items():
+        inc.setdefault(t, []).append((s, e["conf"]))
+    for _ in range(len(g.nodes) + 2):
+        changed = False
+        for n in g.nodes:
+            if n in seeds:
+                continue
+            p = 1.0
+            for s, c in inc.get(n, []):
+                p *= 1 - conf[s] * c
+            v = min(1.0, 1 - p)
+            if abs(v - conf[n]) > 1e-9:
+                conf[n], changed = v, True
+        if not changed:
+            break
+    return conf
+
+
+def best_path(g: Graph, a: str, b: str) -> Optional[Tuple[float, List[str]]]:
+    adj: Dict[str, List[Tuple[str, float]]] = {}
+    for (s, t), e in g.edges.items():
+        if e["conf"] > 0:
+            w = -math.log(min(e["conf"], 0.999999))
+            adj.setdefault(s, []).append((t, w))
+            adj.setdefault(t, []).append((s, w))
+    dist, prev, heap = {a: 0.0}, {}, [(0.0, a)]
+    while heap:
+        d, n = heapq.heappop(heap)
+        if n == b:
+            break
+        if d > dist.get(n, math.inf):
+            continue
+        for m, w in adj.get(n, []):
+            if d + w < dist.get(m, math.inf):
+                dist[m], prev[m] = d + w, n
+                heapq.heappush(heap, (d + w, m))
+    if b not in dist:
+        return None
+    path = [b]
+    while path[-1] != a:
+        path.append(prev[path[-1]])
+    return math.exp(-dist[b]), path[::-1]
+
+
+def correlate(results: List[Dict[str, Any]], redact: bool = False) -> Dict[str, Any]:
+    g, seeds = build_graph(results)
+    if not seeds:
+        return {"type": "graph", "target": "(sin semillas)", "error": "No hay resultados válidos que correlacionar"}
+    conf = compute_conf(g, seeds)
+    nodes = [{**n, "conf": round(conf[n["id"]], 3), "seed": n["id"] in seeds} for n in g.nodes.values()]
+    edges = [dict(e) for e in g.edges.values()]
+    links = []
+    for i, a in enumerate(seeds):
+        for b in seeds[i + 1:]:
+            bp = best_path(g, a, b)
+            links.append({"a": a, "b": b, "conf": round(bp[0], 3) if bp else 0.0, "path": bp[1] if bp else []})
+    labels = {n["id"]: n["label"] for n in nodes}
+    res: Dict[str, Any] = {"type": "graph", "target": ", ".join(labels[s] for s in seeds), "timestamp": now(),
+                           "seeds": seeds, "nodes": nodes, "edges": edges, "seed_links": links}
+    res["observations"] = graph_observations(res, labels)
+    return redact_graph(res) if redact else res
+
+
+def graph_observations(res: Dict[str, Any], labels: Dict[str, str]) -> List[Dict[str, str]]:
+    o: List[Dict[str, str]] = []
+    for l in res["seed_links"]:
+        a, b, c = labels[l["a"]], labels[l["b"]], l["conf"]
+        if c > 0:
+            o.append(obs("ok" if c >= 0.6 else "warn",
+                         f"'{a}' y '{b}' parecen relacionados: confianza {round(c * 100)}% ({conf_label(c)})"))
+        else:
+            o.append(obs("info", f"No se encontró ningún vínculo entre '{a}' y '{b}'"))
+    strong = sum(1 for n in res["nodes"] if n["type"] == "profile" and n["conf"] >= 0.6 and not n["seed"])
+    o.append(obs("info", f"{strong} perfiles con confianza ≥ 60% · {len(res['nodes'])} nodos · {len(res['edges'])} vínculos"))
+    o.append(obs("warn", "La confianza es una estimación heurística (no una probabilidad estadística): "
+                         "mismo username ≠ misma persona. Verifica a mano antes de atribuir identidad."))
+    return o
+
+
+def redact_graph(res: Dict[str, Any]) -> Dict[str, Any]:
+    """Anonimiza ids y enmascara emails, teléfonos, usernames y URLs de perfil."""
+    ids = {n["id"]: f"n{i}" for i, n in enumerate(res["nodes"])}
+    nodes = []
+    for n in res["nodes"]:
+        label, url = redact_text(n["label"]), n.get("url")
+        if n["type"] == "username":
+            label = mask_handle(label)
+        elif n["type"] == "profile" and " · " in label:
+            label = label.split(" · ")[0]  # quita nombres propios (p. ej. el del Gravatar)
+        if url:
+            url = re.sub(r"[^/]+/?$", lambda m: mask_handle(m.group(0).rstrip("/")), url) if n["type"] == "profile" else url
+        nodes.append({**n, "id": ids[n["id"]], "label": label, "url": redact_text(url) if url else None})
+    edges = [{**e, "source": ids[e["source"]], "target": ids[e["target"]]} for e in res["edges"]]
+    links = [{**l, "a": ids[l["a"]], "b": ids[l["b"]], "path": [ids[p] for p in l["path"]]} for l in res["seed_links"]]
+    labels = {n["id"]: n["label"] for n in nodes}
+    out = {**res, "nodes": nodes, "edges": edges, "seed_links": links, "seeds": [ids[s] for s in res["seeds"]],
+           "target": ", ".join(labels[ids[s]] for s in res["seeds"] if ids[s] in labels)}
+    out["observations"] = graph_observations(out, labels)
+    return out
+
+
+def render_graph(r: Dict[str, Any]) -> str:
+    nodes = {n["id"]: n for n in r["nodes"]}
+    adj: Dict[str, List[Dict[str, Any]]] = {}
+    for e in r["edges"]:
+        adj.setdefault(e["source"], []).append(e)
+    o = [hdr("🕸️  GRAFO DE CORRELACIÓN"), kv("Semillas", r["target"]),
+         kv("Nodos / vínculos", f"{len(nodes)} / {len(r['edges'])}")]
+    if r["seed_links"]:
+        o.append(sec("¿Se relacionan las semillas?"))
+        for l in r["seed_links"]:
+            a, b, c = nodes[l["a"]]["label"], nodes[l["b"]]["label"], l["conf"]
+            o.append(f"{C.WHITE}  {a}  ↔  {b}   {conf_color(c)}{round(c * 100)}% {conf_label(c) if c else 'sin vínculo'}{C.RESET}")
+    o.append(sec("Árbol de hallazgos (confianza estimada)"))
+    seen: set = set()
+
+    def walk(nid: str, depth: int, via: Optional[Dict[str, Any]]) -> None:
+        if nid in seen or len(seen) > 220:
+            return
+        seen.add(nid)
+        n = nodes[nid]
+        pad = "  " + "│  " * max(0, depth - 1) + ("├─ " if depth else "")
+        c = n["conf"]
+        o.append(f"{pad}{conf_color(c)}{round(c * 100):>3}%{C.RESET} {C.WHITE}{n['label']}{C.RESET} {C.GRAY}[{n['type']}]{C.RESET}")
+        if via and via["evidence"]:
+            top = max(via["evidence"], key=lambda x: x["conf"])
+            o.append(f"{'  ' + '│  ' * max(0, depth - 1) + '│  '}{C.GRAY}↳ {top['text']}{C.RESET}")
+        kids = sorted(adj.get(nid, []), key=lambda e: -nodes[e["target"]]["conf"])
+        for e in kids[:30]:
+            walk(e["target"], depth + 1, e)
+        if len(kids) > 30:
+            o.append(f"{pad}{C.GRAY}... +{len(kids) - 30} más{C.RESET}")
+
+    for s in r["seeds"]:
+        walk(s, 0, None)
+    return "\n".join(o) + C.RESET
+
+
+_GRAPH_CSS = (
+    ":root{color-scheme:dark light;--bg:#0f1420;--card:#171e2e;--fg:#e6e9f0;--mut:#8a94a8;--ac:#ff8a2b;--bd:#262f45}"
+    "@media(prefers-color-scheme:light){:root{--bg:#f5f6fa;--card:#fff;--fg:#1c2233;--mut:#667086;--bd:#dfe3ee}}"
+    "body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}"
+    "header{padding:14px 20px;border-bottom:1px solid var(--bd)}h1{margin:0;font-size:18px;color:var(--ac)}"
+    ".sub,.mut{color:var(--mut)}main{display:grid;grid-template-columns:1fr 340px;gap:0}"
+    "svg{width:100%;height:calc(100vh - 150px);min-height:420px;background:var(--bg);touch-action:none}"
+    "aside{border-left:1px solid var(--bd);padding:14px 16px;overflow:auto;max-height:calc(100vh - 150px);background:var(--card)}"
+    "aside h3{margin:0 0 4px}aside h4{margin:14px 0 4px}.conf{font-weight:600}.ev{padding:6px 8px;margin:6px 0;"
+    "border:1px solid var(--bd);border-radius:8px;word-break:break-word}a{color:var(--ac)}"
+    ".bar{padding:8px 20px;display:flex;gap:18px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--bd)}"
+    ".dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px}"
+    ".obs{padding:8px 20px;margin:0;list-style:none;border-bottom:1px solid var(--bd)}.obs li{padding:2px 0}"
+    "@media(max-width:800px){main{grid-template-columns:1fr}aside{border-left:0;max-height:none}}"
+)
+_GRAPH_JS = r'''
+(function(){
+"use strict";
+var D=JSON.parse(document.getElementById('data').textContent);
+var NS='http://www.w3.org/2000/svg',svg=document.getElementById('g');
+var COL={email:'#4aa3ff',username:'#ff8a2b',profile:'#2ecc71',domain:'#b266ff',ip:'#ff5c8a',asn:'#8a94a8',service:'#f1c40f',phone:'#1abc9c',other:'#9aa4b5'};
+var W=900,H=600,drag=null,alpha=1,minc=0,running=false;
+function measure(){var r=svg.getBoundingClientRect();W=r.width||900;H=r.height||600;}
+measure();
+var nodes=D.nodes.map(function(n,i){var a=i*2.399963,rad=40+14*Math.sqrt(i);
+  return Object.assign({},n,{x:W/2+Math.cos(a)*rad,y:H/2+Math.sin(a)*rad,vx:0,vy:0,fixed:false});});
+var byId={};nodes.forEach(function(n){byId[n.id]=n;});
+var links=D.edges.map(function(e){return Object.assign({},e,{s:byId[e.source],t:byId[e.target]});}).filter(function(l){return l.s&&l.t;});
+function el(tag,attrs,parent){var e=document.createElementNS(NS,tag);for(var k in attrs){e.setAttribute(k,attrs[k]);}if(parent){parent.appendChild(e);}return e;}
+var gl=el('g',{},svg),gn=el('g',{},svg);
+links.forEach(function(l){l.el=el('line',{stroke:'#8a94a8','stroke-linecap':'round'},gl);});
+nodes.forEach(function(n){
+  var g=el('g',{style:'cursor:pointer'},gn);n.r=n.seed?13:9;
+  n.c=el('circle',{r:n.r,fill:COL[n.type]||COL.other,stroke:n.seed?'#ffffff':'none','stroke-width':2},g);
+  n.t=el('text',{'font-size':'11',fill:'currentColor',dy:n.r+12,'text-anchor':'middle'},g);
+  n.t.textContent=n.label.length>26?n.label.slice(0,25)+'\u2026':n.label;n.g=g;
+  g.addEventListener('click',function(ev){ev.stopPropagation();select(n);});
+  g.addEventListener('pointerdown',function(ev){drag=n;n.fixed=true;alpha=Math.max(alpha,0.4);kick();ev.preventDefault();});
+});
+svg.addEventListener('pointermove',function(ev){if(!drag){return;}var r=svg.getBoundingClientRect();drag.x=ev.clientX-r.left;drag.y=ev.clientY-r.top;alpha=Math.max(alpha,0.3);kick();});
+window.addEventListener('pointerup',function(){if(drag){drag.fixed=false;drag=null;}});
+function visible(n){return n.seed||n.conf>=minc;}
+function tick(){
+  var i,j,a,b,dx,dy,d2,d,f;
+  for(i=0;i<nodes.length;i++){a=nodes[i];if(!visible(a)){continue;}
+    for(j=i+1;j<nodes.length;j++){b=nodes[j];if(!visible(b)){continue;}
+      dx=a.x-b.x;dy=a.y-b.y;d2=dx*dx+dy*dy+0.01;if(d2>90000){continue;}d=Math.sqrt(d2);f=1800/d2;
+      a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f;}}
+  links.forEach(function(l){if(!visible(l.s)||!visible(l.t)){return;}
+    dx=l.t.x-l.s.x;dy=l.t.y-l.s.y;d=Math.sqrt(dx*dx+dy*dy)+0.01;f=(d-90-(1-l.conf)*60)*0.02;
+    l.s.vx+=dx/d*f;l.s.vy+=dy/d*f;l.t.vx-=dx/d*f;l.t.vy-=dy/d*f;});
+  nodes.forEach(function(n){if(!visible(n)){return;}
+    n.vx+=(W/2-n.x)*0.004;n.vy+=(H/2-n.y)*0.004;
+    if(!n.fixed){n.x+=n.vx*alpha;n.y+=n.vy*alpha;}n.vx*=0.6;n.vy*=0.6;
+    n.x=Math.max(20,Math.min(W-20,n.x));n.y=Math.max(20,Math.min(H-30,n.y));});
+}
+function draw(){
+  nodes.forEach(function(n){var v=visible(n);n.g.style.display=v?'':'none';
+    if(v){n.g.setAttribute('transform','translate('+n.x.toFixed(1)+','+n.y.toFixed(1)+')');n.c.setAttribute('opacity',(0.35+0.65*n.conf).toFixed(2));}});
+  links.forEach(function(l){var v=visible(l.s)&&visible(l.t);l.el.style.display=v?'':'none';
+    if(v){l.el.setAttribute('x1',l.s.x.toFixed(1));l.el.setAttribute('y1',l.s.y.toFixed(1));
+      l.el.setAttribute('x2',l.t.x.toFixed(1));l.el.setAttribute('y2',l.t.y.toFixed(1));
+      l.el.setAttribute('stroke-width',(0.6+3*l.conf).toFixed(2));l.el.setAttribute('stroke-opacity',(0.25+0.6*l.conf).toFixed(2));}});
+}
+function loop(){tick();draw();alpha*=0.992;if(alpha>0.02||drag){requestAnimationFrame(loop);}else{running=false;}}
+function kick(){if(!running){running=true;requestAnimationFrame(loop);}}
+var side=document.getElementById('side');
+function pct(c){return Math.round(c*100)+'%';}
+function lab(c){return c>=0.85?'alta':c>=0.6?'media':c>=0.3?'baja':'muy baja (hip\u00f3tesis)';}
+function add(parent,tag,text,cls){var e=document.createElement(tag);e.textContent=text;if(cls){e.className=cls;}parent.appendChild(e);return e;}
+function select(n){
+  while(side.firstChild){side.removeChild(side.firstChild);}
+  add(side,'h3',n.label);add(side,'p',n.type+(n.seed?' \u00b7 semilla':''),'mut');
+  add(side,'p','Confianza estimada: '+pct(n.conf)+' ('+lab(n.conf)+')','conf');
+  if(n.url&&/^https?:\/\//i.test(n.url)){var p=add(side,'p','');var a=document.createElement('a');
+    a.href=n.url;a.rel='noopener noreferrer nofollow';a.target='_blank';a.textContent=n.url;p.appendChild(a);}
+  var inc=links.filter(function(l){return l.t===n;});
+  if(inc.length){add(side,'h4','C\u00f3mo se lleg\u00f3 aqu\u00ed');
+    inc.forEach(function(l){var box=add(side,'div','','ev');add(box,'b',l.s.label+' \u2192 '+pct(l.conf));
+      l.evidence.forEach(function(e){add(box,'div','\u2022 '+e.text+' ('+pct(e.conf)+')','mut');});});}
+}
+var rng=document.getElementById('min'),rv=document.getElementById('minv');
+rng.addEventListener('input',function(){minc=rng.value/100;rv.textContent=rng.value+'%';alpha=0.6;kick();});
+window.addEventListener('resize',function(){measure();});
+kick();
+})();
+'''
+
+
+def build_graph_html(res: Dict[str, Any]) -> str:
+    nonce = secrets.token_urlsafe(16)
+    data = json.dumps({"nodes": res["nodes"], "edges": res["edges"]}, ensure_ascii=True) \
+        .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    obs_html = "".join(f"<li>{ICON.get(x.get('level'), '•')} {_h(x.get('text'))}</li>" for x in res.get("observations", []))
+    legend = "".join(f'<span><i class="dot" style="background:{c}"></i>{_h(t)}</span>' for t, c in (
+        ("email", "#4aa3ff"), ("username", "#ff8a2b"), ("perfil", "#2ecc71"), ("dominio", "#b266ff"),
+        ("ip", "#ff5c8a"), ("servicio", "#f1c40f"), ("teléfono", "#1abc9c"), ("otro", "#9aa4b5")))
+    return (
+        "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+        f"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'\">"
+        "<meta name=\"referrer\" content=\"no-referrer\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        f"<title>LYRA PRO - Grafo</title><style>{_GRAPH_CSS}</style></head><body>"
+        f"<header><h1>LYRA PRO · Grafo de correlación</h1><div class=\"sub\">Semillas: {_h(res['target'])} · {_h(now())} · "
+        "opacidad y grosor = confianza estimada · arrastra nodos · clic para ver la evidencia</div></header>"
+        f"<div class=\"bar\"><label>Confianza mínima <input id=\"min\" type=\"range\" min=\"0\" max=\"100\" value=\"0\"> "
+        f"<b id=\"minv\">0%</b></label>{legend}</div><ul class=\"obs\">{obs_html}</ul>"
+        "<main><svg id=\"g\"></svg><aside id=\"side\"><p class=\"mut\">Haz clic en un nodo para ver por qué está aquí.</p></aside></main>"
+        f"<script type=\"application/json\" id=\"data\">{data}</script><script nonce=\"{nonce}\">{_GRAPH_JS}</script></body></html>")
+
+
+# ==========================================================
+# AUDITORÍA DE EXPOSICIÓN (datos propios o con autorización)
+# ==========================================================
+def exposure_level(score: int) -> str:
+    return "BAJO" if score < 15 else "MODERADO" if score < 40 else "ALTO" if score < 70 else "CRÍTICO"
+
+
+def exposure_audit(inputs: Dict[str, List[str]], breaches: bool = False) -> Dict[str, Any]:
+    a = default_args(breaches=breaches, pivot=False)
+    results: List[Dict[str, Any]] = []
+    for em in inputs.get("emails", []):
+        results += execute("email", em, default_args(breaches=breaches, pivot=True, no_log=True))
+    for u in inputs.get("users", []):
+        results += execute("username", u, a)
+    for d in inputs.get("domains", []):
+        results += execute("domain", d, a)
+    for ip in inputs.get("ips", []):
+        results += execute("ip", ip, a)
+    for p in inputs.get("phones", []):
+        results += execute("phone", p, a)
+    findings: List[Dict[str, Any]] = []
+
+    def add(points: int, text: str, action: str, detail: Optional[List[str]] = None) -> None:
+        findings.append({"points": points, "text": text, "action": action, "detail": detail or []})
+
+    seen_users: set = set()
+    profile_list: List[Dict[str, str]] = []
+
+    def account_review(ur: Dict[str, Any]) -> None:
+        if "error" in ur or ur["target"].lower() in seen_users:
+            return
+        seen_users.add(ur["target"].lower())
+        n = len(ur["found"])
+        profile_list.extend({"name": p["name"], "url": p["url"]} for p in ur["found"])
+        if n:
+            add(min(30, 2 * n), f"{n} perfiles públicos con el username '{ur['target']}'",
+                "Revisa cada uno: cierra los que no uses, quita datos personales de bio y foto y ajusta la privacidad. "
+                "Comprueba que de verdad son tuyos (pueden ser homónimos).", [p["name"] for p in ur["found"]])
+
+    for r in results:
+        if "error" in r:
+            add(0, f"{r.get('type', '?')} '{r.get('target')}': {r['error']}", "Corrige el dato e inténtalo de nuevo")
+            continue
+        t = r["type"]
+        if t == "email":
+            d = r["data"]
+            bs = d.get("breaches")
+            if bs and bs.get("breaches"):
+                n = len(bs["breaches"])
+                pw = sum(1 for b in bs["breaches"] if any("assword" in x for x in b["data"]))
+                add(min(30, 6 * n) + min(10, 4 * pw), f"{r['target']}: {n} brechas conocidas ({pw} con contraseñas)",
+                    "Cambia las contraseñas de esos servicios (y de cualquier sitio donde las reutilizaras), activa la "
+                    "verificación en dos pasos y usa un gestor de contraseñas.",
+                    [f"{b['name']} ({b['date']})" for b in bs["breaches"]])
+            elif bs and not bs.get("enabled"):
+                add(0, f"{r['target']}: brechas sin comprobar", "Define HIBP_API_KEY para comprobar brechas de tu email")
+            g = d["gravatar"]
+            if g.get("found"):
+                acc = len(g.get("accounts", []))
+                add(3 + min(9, 3 * acc) + (4 if g.get("display_name") or g.get("location") else 0),
+                    f"{r['target']}: perfil público de Gravatar ({acc} cuentas enlazadas)",
+                    "Revisa tu perfil en gravatar.com: elimina nombre, ubicación y cuentas enlazadas que no quieras "
+                    "mostrar, o borra el perfil.", [a_.get("url") or "" for a_ in g.get("accounts", [])])
+            if d["github"].get("users"):
+                add(8, f"{r['target']}: aparece como email público en GitHub ({d['github']['users'][0]['login']})",
+                    "En GitHub → Settings → Emails activa 'Keep my email address private' y revisa los commits antiguos.")
+            if r.get("pivot"):
+                account_review(r["pivot"])
+        elif t == "username":
+            account_review(r)
+        elif t == "domain":
+            d, dom = r["data"], r["target"]
+            au, rd, has_mail = d["email_auth"], d["rdap"], bool(d["dns"].get("MX"))
+            if has_mail:
+                if au["spf_policy"] and "PERMISIVO" in au["spf_policy"]:
+                    add(15, f"{dom}: SPF permisivo (+all)", "Cambia el SPF a '-all' o '~all' con solo tus emisores legítimos.")
+                elif not au["spf"]:
+                    add(8, f"{dom}: sin SPF", "Publica un TXT SPF: 'v=spf1 include:<tu proveedor> -all'.")
+                if not au["dmarc"]:
+                    add(8, f"{dom}: sin DMARC", f"Publica TXT en _dmarc.{dom}: 'v=DMARC1; p=none; rua=mailto:tu@correo' y "
+                        "súbelo a quarantine/reject cuando verifiques que todo tu correo legítimo pasa SPF/DKIM.")
+                elif au["dmarc_policy"] == "none":
+                    add(4, f"{dom}: DMARC solo en modo monitor", "Sube la política a quarantine y luego a reject.")
+                if not d["mail_extras"]["mta_sts"]:
+                    add(2, f"{dom}: sin MTA-STS", "Publica MTA-STS para forzar cifrado TLS en el correo entrante.")
+            if not d["dnssec"]:
+                add(2, f"{dom}: sin DNSSEC", "Actívalo en tu registrador/proveedor DNS si lo soporta.")
+            if not d["dns"].get("CAA"):
+                add(2, f"{dom}: sin registros CAA", "Añade CAA para limitar qué CA puede emitir certificados.")
+            exp = days_until((rd.get("events") or {}).get("expiration"))
+            if exp is not None and exp < 30:
+                add(6, f"{dom}: caduca en {exp} días", "Renueva el dominio y activa la renovación automática.")
+            subs = (d.get("subdomains") or {}).get("subdomains") or []
+            if len(subs) > 50:
+                add(3, f"{dom}: {len(subs)} subdominios públicos en certificados",
+                    "Revisa y da de baja subdominios que ya no uses (reducen la superficie expuesta).")
+        elif t == "ip":
+            sh = r["data"].get("shodan") or {}
+            ports = [p for p in sh.get("ports", []) if p not in (80, 443)] if sh.get("found") else []
+            if ports:
+                add(min(16, 4 * len(ports)), f"{r['target']}: puertos no web indexados ({', '.join(map(str, ports))})",
+                    "Cierra o restringe con firewall los servicios que no necesites exponer a Internet.")
+        elif t == "phone":
+            add(0, f"{r['data']['e164']}: no se puede comprobar automáticamente si aparece en Internet",
+                "Busca tu número entre comillas en buscadores (usa el comando 'dorks') y pide la retirada donde aparezca.")
+    findings.sort(key=lambda f: -f["points"])
+    score = min(100, sum(f["points"] for f in findings))
+    flat = [x for v in inputs.values() for x in v]
+    o = [obs("bad" if f["points"] >= 10 else "warn" if f["points"] >= 4 else "info",
+             f"(+{f['points']}) {f['text']} → {f['action']}") for f in findings]
+    o.append(obs("info", "La puntuación es orientativa: suma señales públicas, no mide riesgo real."))
+    return {"type": "exposure", "target": ", ".join(flat), "timestamp": now(), "score": score,
+            "level": exposure_level(score), "findings": findings, "accounts_to_review": profile_list,
+            "observations": o, "sources": results}
+
+
+def render_exposure(r: Dict[str, Any]) -> str:
+    sc = r["score"]
+    col = C.GREEN if sc < 15 else C.YELLOW if sc < 40 else C.ORANGE if sc < 70 else C.RED
+    bar = "█" * (sc // 5) + "░" * (20 - sc // 5)
+    o = [hdr("🛡️  AUDITORÍA DE EXPOSICIÓN"), kv("Analizado", r["target"]),
+         f"\n{C.CYAN}Nivel de exposición: {col}{C.BOLD}{r['level']}{C.RESET}  {col}{bar} {sc}/100{C.RESET}"]
+    todo = [f for f in r["findings"] if f["points"] > 0]
+    o.append(sec("Qué hacer primero"))
+    if not todo:
+        o.append(f"{C.GREEN}  ✅ No se detectaron señales de exposición relevantes{C.RESET}")
+    for i, f in enumerate(todo[:10], 1):
+        o.append(f"{C.WHITE}  {i}. {f['text']} {C.GRAY}(+{f['points']}){C.RESET}")
+        o.append(f"{C.GRAY}     → {f['action']}{C.RESET}")
+        for dtl in f["detail"][:8]:
+            if dtl:
+                o.append(f"{C.GRAY}       · {dtl}{C.RESET}")
+    info = [f for f in r["findings"] if f["points"] == 0]
+    if info:
+        o.append(sec("Notas"))
+        o += [f"{C.GRAY}  • {f['text']}{C.RESET}" for f in info]
+    o.append(f"\n{C.GRAY}ℹ️ Puntuación orientativa. Úsala como lista de tareas, no como diagnóstico.{C.RESET}")
+    return "\n".join(o)
+
+
+# ==========================================================
+# CASOS CON EVIDENCIA SELLADA + WATCH
+# ==========================================================
+CASES_DIR = HOME / "cases"
+CASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+GENESIS = "0" * 64
+IGNORE_KEYS = {"timestamp", "not_found", "checked", "inconclusive", "possible", "raw_output", "local_times",
+               "observations", "pivot", "closest", "domain_age_days"}
+SOURCES_BY_TYPE = {
+    "email": ["DNS público", "Gravatar", "GitHub API", "keys.openpgp.org", "rdap.org"],
+    "domain": ["DNS público", "rdap.org", "crt.sh", "Wayback Machine", "Team Cymru (DNS)"],
+    "ip": ["rdap.org", "Team Cymru (DNS)", "Tor Project", "DNS inverso"],
+    "username": ["Perfiles públicos de cada sitio (URL en cada resultado)"],
+    "phone": ["libphonenumber (datos locales)"],
+}
+
+
+def _canon(o: Any) -> str:
+    return json.dumps(o, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _sha(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def case_dir(name: str) -> Path:
+    if not CASE_RE.match(name or ""):
+        raise ValueError("Nombre de caso inválido (solo letras, números, '_' y '-', máx. 40)")
+    return CASES_DIR / name
+
+
+def case_meta(name: str) -> Dict[str, Any]:
+    p = case_dir(name) / "case.json"
+    if not p.exists():
+        raise FileNotFoundError(f"El caso '{name}' no existe (usa: case new {name} --purpose ...)")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def case_expired(meta: Dict[str, Any]) -> bool:
+    d = parse_date(meta.get("expires"))
+    return bool(d and datetime.now(timezone.utc) > d)
+
+
+def case_entries(name: str) -> List[Dict[str, Any]]:
+    p = case_dir(name) / "entries.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def case_new(name: str, purpose: str, ttl_days: int) -> Dict[str, Any]:
+    d = case_dir(name)
+    if d.exists():
+        raise FileExistsError(f"El caso '{name}' ya existe")
+    d.mkdir(parents=True, mode=0o700)
+    created = datetime.now(timezone.utc)
+    meta = {"name": name, "purpose": purpose, "purpose_text": PURPOSES[purpose], "created": created.isoformat(timespec="seconds"),
+            "expires": (created + timedelta(days=ttl_days)).isoformat(timespec="seconds") if ttl_days > 0 else None,
+            "tool": f"lyra_pro {__version__}"}
+    (d / "case.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    (d / "entries.jsonl").write_text("", encoding="utf-8")
+    return meta
+
+
+def seal_entry(name: str, kind: str, target: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    entries = case_entries(name)
+    e: Dict[str, Any] = {"seq": len(entries) + 1, "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                         "kind": kind, "target": target, "tool": f"lyra_pro {__version__}",
+                         "sources": SOURCES_BY_TYPE.get(kind, []), "data": data,
+                         "data_sha256": _sha(_canon(data)), "prev": entries[-1]["entry_hash"] if entries else GENESIS}
+    e["entry_hash"] = _sha(_canon(e))
+    with open(case_dir(name) / "entries.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(e, ensure_ascii=False, sort_keys=True, default=str) + "\n")
+    return e
+
+
+def case_verify(name: str) -> Tuple[bool, List[str], str]:
+    problems, prev = [], GENESIS
+    entries = case_entries(name)
+    for i, e in enumerate(entries, 1):
+        if e.get("seq") != i:
+            problems.append(f"#{i}: numeración rota")
+        if e.get("prev") != prev:
+            problems.append(f"#{i}: la cadena no enlaza con la entrada anterior")
+        if _sha(_canon(e.get("data"))) != e.get("data_sha256"):
+            problems.append(f"#{i}: los datos fueron modificados")
+        body = {k: v for k, v in e.items() if k != "entry_hash"}
+        if _sha(_canon(body)) != e.get("entry_hash"):
+            problems.append(f"#{i}: el hash de la entrada no coincide")
+        prev = e.get("entry_hash", "")
+    return (not problems), problems, prev
+
+
+def latest_by_target(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for e in entries:
+        out[e["target"]] = e
+    return out
+
+
+def facts(o: Any, path: str = "") -> set:
+    out: set = set()
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k not in IGNORE_KEYS:
+                out |= facts(v, f"{path}.{k}" if path else k)
+    elif isinstance(o, list):
+        for v in o:
+            out.add(f"{path}[]={_canon(v)[:300]}" if isinstance(v, (dict, list)) else f"{path}[]={v}")
+    else:
+        out.add(f"{path}={o}")
+    return out
+
+
+def diff_data(old: Dict[str, Any], new: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    a, b = facts(old), facts(new)
+    return sorted(b - a), sorted(a - b)
+
+
+def case_run_target(name: str, target: str, kind: str, args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    k = detect_type(target) if kind == "auto" else kind
+    if k == "username":
+        target = target.lstrip("@")
+    res = execute(k, target, default_args(breaches=getattr(args, "breaches", False), pivot=False,
+                                          no_log=getattr(args, "no_log", False)))[0]
+    return (None, res["error"]) if "error" in res else (res, None)
+
+
+def cmd_case(args: argparse.Namespace) -> int:
+    act, name = args.action, args.name
+    CASES_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if act == "list":
+            print(hdr("📁 CASOS"))
+            for d in sorted(p for p in CASES_DIR.iterdir() if p.is_dir()):
+                try:
+                    m = case_meta(d.name)
+                except (OSError, ValueError):
+                    continue
+                st = f"{C.RED}CADUCADO{C.RESET}" if case_expired(m) else f"{C.GREEN}activo{C.RESET}"
+                print(f"{C.WHITE}  {d.name:<20}{C.RESET}{len(case_entries(d.name)):>4} entradas · {m['purpose']} · "
+                      f"expira {m['expires'] or 'nunca'} · {st}")
+            return 0
+        if act == "purge":
+            n = 0
+            for d in [p for p in CASES_DIR.iterdir() if p.is_dir()]:
+                try:
+                    if case_expired(case_meta(d.name)):
+                        shutil.rmtree(d)
+                        n += 1
+                        print(f"{C.YELLOW}Eliminado caso caducado: {d.name}{C.RESET}")
+                except (OSError, ValueError):
+                    pass
+            print(f"{n} caso(s) eliminados")
+            return 0
+        if not name:
+            print(f"{C.RED}Indica el nombre del caso{C.RESET}", file=sys.stderr)
+            return 2
+        if act == "new":
+            p = require_purpose(args)
+            if not p:
+                return 2
+            m = case_new(name, p, args.ttl_days)
+            print(f"{C.GREEN}✅ Caso '{name}' creado{C.RESET}\n{kv('Finalidad', m['purpose_text'])}\n"
+                  f"{kv('Caduca', m['expires'] or 'nunca (--ttl-days 0)')}")
+            return 0
+        if act == "delete":
+            if not args.yes:
+                print(f"{C.RED}Esto borra el caso y su evidencia. Repite con --yes{C.RESET}", file=sys.stderr)
+                return 2
+            shutil.rmtree(case_dir(name))
+            print("Caso eliminado")
+            return 0
+        meta = case_meta(name)
+        if act == "add":
+            if case_expired(meta):
+                print(f"{C.RED}El caso ha caducado ({meta['expires']}). Usa 'case purge' o crea otro.{C.RESET}", file=sys.stderr)
+                return 2
+            if not args.target:
+                print(f"{C.RED}Indica el objetivo{C.RESET}", file=sys.stderr)
+                return 2
+            res, err = case_run_target(name, args.target, args.type, args)
+            if err:
+                print(f"{C.RED}{err}{C.RESET}", file=sys.stderr)
+                return 1
+            e = seal_entry(name, res["type"], args.target.lstrip("@") if res["type"] == "username" else args.target, res)
+            print(f"{C.GREEN}🔏 Entrada #{e['seq']} sellada{C.RESET}\n{kv('Datos SHA-256', e['data_sha256'])}\n"
+                  f"{kv('Ancla (hash de cadena)', e['entry_hash'])}")
+            return 0
+        entries = case_entries(name)
+        ok, problems, head = case_verify(name)
+        if act == "verify":
+            print(hdr(f"🔏 VERIFICACIÓN · {name}"))
+            print(kv("Entradas", len(entries)), kv("Ancla actual", head), sep="\n")
+            if ok:
+                print(f"{C.GREEN}✅ Cadena íntegra: ninguna entrada ha sido alterada desde que se selló.{C.RESET}")
+            else:
+                print(f"{C.RED}❌ Se detectaron alteraciones:{C.RESET}")
+                print("\n".join(f"{C.RED}  • {p}{C.RESET}" for p in problems))
+            print(f"\n{C.GRAY}Guarda el ancla fuera de este equipo (email, impresión o servicio de sellado de tiempo): sin un "
+                  f"ancla externa, quien controle los archivos podría reescribir toda la cadena.{C.RESET}")
+            return 0 if ok else 1
+        if act == "show":
+            print(hdr(f"📁 CASO · {name}"))
+            print(kv("Finalidad", meta["purpose_text"]), kv("Creado", meta["created"]),
+                  kv("Caduca", meta["expires"] or "nunca"), kv("Integridad", "✅ íntegra" if ok else "❌ ALTERADA"), sep="\n")
+            for t, e in latest_by_target(entries).items():
+                print(f"{C.WHITE}  • {t}{C.GRAY} ({e['kind']}) · última entrada #{e['seq']} · {e['ts']}{C.RESET}")
+            return 0
+        results = [e["data"] for e in latest_by_target(entries).values()]
+        if not results:
+            print(f"{C.YELLOW}El caso está vacío{C.RESET}")
+            return 1
+        out_args = default_args(output=args.output, redact=args.redact, json=getattr(args, "json", False))
+        if act == "graph":
+            gr = correlate(results, redact=args.redact)
+            if "error" in gr:
+                print(f"{C.RED}{gr['error']}{C.RESET}", file=sys.stderr)
+                return 1
+            print(render(gr))
+            if args.output:
+                Path(args.output).write_text(build_graph_html(gr) if args.output.lower().endswith((".html", ".htm"))
+                                             else json.dumps(gr, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(f"{C.GREEN}💾 Guardado en {args.output}{C.RESET}", file=sys.stderr)
+            return 0
+        if act == "report":
+            head_card = {"type": "case", "target": name, "purpose": meta["purpose_text"], "created": meta["created"],
+                         "expires": meta["expires"], "entries": len(entries), "chain_head": head, "chain_ok": ok,
+                         "observations": [obs("ok" if ok else "bad", "Cadena de evidencia íntegra" if ok else "¡Cadena alterada!"),
+                                          obs("info", "Anclaje: guarda el hash de cadena fuera de este equipo para probar el momento del sellado")]}
+            emit([head_card] + results, out_args)
+            return 0
+    except (ValueError, FileNotFoundError, FileExistsError) as e:
+        print(f"{C.RED}{e}{C.RESET}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    try:
+        meta = case_meta(args.name)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"{C.RED}{e}{C.RESET}", file=sys.stderr)
+        return 2
+    changed_any = False
+    try:
+        while True:
+            if case_expired(meta):
+                print(f"{C.RED}El caso ha caducado: detengo la vigilancia.{C.RESET}")
+                return 2
+            print(hdr(f"👁️  WATCH · {args.name} · {now()}"))
+            for t, last in latest_by_target(case_entries(args.name)).items():
+                res, err = case_run_target(args.name, t, last["kind"], args)
+                if err:
+                    print(f"{C.YELLOW}  ⚠️ {t}: {err}{C.RESET}")
+                    continue
+                added, removed = diff_data(last["data"], res)
+                if not added and not removed:
+                    print(f"{C.GREEN}  ✅ {t}: sin cambios{C.RESET}")
+                    continue
+                changed_any = True
+                e = seal_entry(args.name, last["kind"], t, res)
+                print(f"{C.ORANGE}  🔔 {t}: {len(added)} nuevos, {len(removed)} desaparecidos (entrada #{e['seq']} sellada){C.RESET}")
+                print("\n".join(f"{C.GREEN}     + {x[:160]}{C.RESET}" for x in added[:25]))
+                print("\n".join(f"{C.RED}     - {x[:160]}{C.RESET}" for x in removed[:25]))
+            if not args.every:
+                break
+            time.sleep(args.every * 60)
+    except KeyboardInterrupt:
+        print(f"\n{C.YELLOW}Vigilancia detenida{C.RESET}")
+    return 10 if changed_any else 0
+
+
+# ==========================================================
+# COMANDOS: correlate / exposure
+# ==========================================================
+def cmd_correlate(args: argparse.Namespace, targets: List[str]) -> int:
+    if not require_purpose(args):
+        return 2
+    results: List[Dict[str, Any]] = []
+    for t in targets:
+        print(f"{C.GRAY}Recopilando {t}...{C.RESET}", file=sys.stderr)
+        results += execute("auto", t, default_args(pivot=True, no_log=getattr(args, "no_log", False),
+                                                   threads=getattr(args, "threads", 20)))
+    gr = correlate(results, redact=getattr(args, "redact", False))
+    if "error" in gr:
+        print(f"{C.RED}{gr['error']}{C.RESET}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(gr, ensure_ascii=False, indent=2))
+    else:
+        print(render(gr))
+    out = getattr(args, "output", None)
+    if out:
+        content = build_graph_html(gr) if out.lower().endswith((".html", ".htm")) else json.dumps(gr, ensure_ascii=False, indent=2)
+        Path(out).write_text(content, encoding="utf-8")
+        print(f"{C.GREEN}💾 Guardado en {out}{C.RESET}", file=sys.stderr)
+    return 0
+
+
+def cmd_exposure(args: argparse.Namespace) -> int:
+    inputs = {"emails": args.email or [], "users": [u.lstrip("@") for u in (args.user or [])],
+              "domains": args.domain or [], "phones": args.phone or [], "ips": args.ip or []}
+    if not any(inputs.values()):
+        print(f"{C.RED}Indica algo que auditar: --email, --user, --domain, --phone o --ip{C.RESET}", file=sys.stderr)
+        return 2
+    if not require_purpose(args, allowed=["own", "authorized"]):
+        return 2
+    res = exposure_audit(inputs, breaches=bool(os.environ.get("HIBP_API_KEY")))
+    emit([res], args)
+    if getattr(args, "graph", None):
+        gr = correlate(res["sources"], redact=getattr(args, "redact", False))
+        if "error" not in gr:
+            Path(args.graph).write_text(build_graph_html(gr), encoding="utf-8")
+            print(f"{C.GREEN}🕸️  Grafo guardado en {args.graph}{C.RESET}", file=sys.stderr)
+    return 0
+
+
+# ==========================================================
 # MENÚ INTERACTIVO
 # ==========================================================
 def default_args(**kw: Any) -> argparse.Namespace:
     base = dict(json=False, output=None, no_log=False, engine="lyra", category=None, threads=20,
-                top_sites=500, tool_timeout=900, region=None, fast=False, pivot=False, breaches=False, plain=False)
+                top_sites=500, tool_timeout=900, region=None, fast=False, pivot=False, breaches=False, plain=False,
+                purpose=None, redact=False, graph=None)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -1765,7 +2687,8 @@ def banner() -> None:
 {C.YELLOW}      🔍 OSINT pasivo · fuentes públicas · uso ético{C.RESET}
 {C.WHITE}      📊 {len(SITES)} sitios (motor LYRA con calibración)
       {mg} Maigret   {sh} Sherlock   {hb} HIBP   {sd} Shodan{C.RESET}
-{C.GRAY}      Sin login · sin mensajes · sin sondeo SMTP · informes HTML/MD{C.RESET}""")
+{C.GRAY}      Sin login · sin mensajes · sin sondeo SMTP · informes HTML/MD{C.RESET}
+{C.CYAN}      🕸️ grafo con confianza · 🛡️ auditoría · 🔏 casos sellados · 👁️ watch{C.RESET}""")
 
 
 def interactive() -> None:
@@ -1776,7 +2699,11 @@ def interactive() -> None:
              ("8", "⚡ Username (Sherlock)", "user_sherlock"), ("9", "🧩 Variantes de un nombre", "variants"),
              ("10", "🤖 Automático", "auto"), ("11", "🔎 Dorks", "dorks"), ("12", "🩺 Diagnóstico", "doctor"),
              ("13", "🕘 Historial", "history"), ("14", "🔧 Instalar Maigret/Sherlock", "install"),
-             ("15", "🧹 Limpiar caché", "cache"), ("0", "🚪 Salir", "exit")]
+             ("15", "🧹 Limpiar caché", "cache"),
+             ("16", "🕸️  Correlación con grafo (confianza)", "correlate"),
+             ("17", "🛡️  Auditoría de MI exposición", "exposure"),
+             ("18", "📁 Casos sellados y watch (ayuda)", "cases"),
+             ("0", "🚪 Salir", "exit")]
     while True:
         os.system("cls" if os.name == "nt" else "clear")
         banner()
@@ -1798,6 +2725,28 @@ def interactive() -> None:
             elif action == "cache":
                 cache.clear()
                 print(f"{C.GREEN}Caché vaciada{C.RESET}")
+            elif action == "correlate":
+                tg = [x.strip() for x in input(f"{C.WHITE}Objetivos separados por coma (email, @usuario, dominio...): {C.RESET}").split(",") if x.strip()]
+                if tg:
+                    a = default_args()
+                    a.output = input("Guardar grafo (ej. grafo.html) o Enter: ").strip() or None
+                    a.redact = input("¿Enmascarar datos personales? [s/N]: ").strip().lower() == "s"
+                    cmd_correlate(a, tg)
+            elif action == "exposure":
+                lst = lambda q: [x.strip() for x in input(q).split(",") if x.strip()]
+                a = default_args()
+                a.email, a.user = lst("Tus emails (coma): "), lst("Tus usernames (coma): ")
+                a.domain, a.phone, a.ip = lst("Tus dominios (coma): "), lst("Tus teléfonos (coma): "), []
+                a.output = input("Guardar informe (ej. exposicion.html) o Enter: ").strip() or None
+                cmd_exposure(a)
+            elif action == "cases":
+                print(f"{C.CYAN}Los casos se gestionan por línea de comandos:{C.RESET}\n"
+                      "  python lyra_pro.py case new MICASO --purpose authorized\n"
+                      "  python lyra_pro.py case add MICASO ejemplo.com\n"
+                      "  python lyra_pro.py case verify MICASO\n"
+                      "  python lyra_pro.py case graph MICASO -o grafo.html\n"
+                      "  python lyra_pro.py case report MICASO -o informe.html --redact\n"
+                      "  python lyra_pro.py watch MICASO --every 60")
             elif action == "doctor":
                 doctor()
             elif action == "history":
@@ -1833,6 +2782,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("-f", "--file", help="archivo con un objetivo por línea")
     common.add_argument("--no-color", action="store_true")
     common.add_argument("--no-log", action="store_true", help="no registrar en audit.log")
+    common.add_argument("--purpose", choices=list(PURPOSES), help="finalidad declarada (obligatoria en correlate/exposure/case new)")
+    common.add_argument("--redact", action="store_true", help="enmascarar emails, teléfonos y usernames en la salida")
 
     p = argparse.ArgumentParser(prog="lyra_pro", description="LYRA PRO - OSINT pasivo y ético")
     sub = p.add_subparsers(dest="cmd")
@@ -1859,6 +2810,25 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--tool-timeout", type=int, default=900)
         if name == "variants":
             sp.add_argument("--plain", action="store_true", help="solo la lista, una por línea (para 'user -f')")
+    co = sub.add_parser("correlate", parents=[common], help="correlacionar objetivos en un grafo con nivel de confianza")
+    co.add_argument("target", nargs="*", help="emails, @usernames, dominios, IPs o teléfonos")
+    co.add_argument("--threads", type=int, default=20)
+    ex = sub.add_parser("exposure", parents=[common], help="auditoría de TU exposición pública (datos propios o autorizados)")
+    for opt in ("email", "user", "domain", "phone", "ip"):
+        ex.add_argument(f"--{opt}", action="append", help=f"{opt} a auditar (repetible)")
+    ex.add_argument("--graph", help="guardar además el grafo (.html)")
+    cs = sub.add_parser("case", parents=[common], help="casos con evidencia sellada (hash encadenado)")
+    cs.add_argument("action", choices=["new", "add", "list", "show", "verify", "graph", "report", "purge", "delete"])
+    cs.add_argument("name", nargs="?")
+    cs.add_argument("target", nargs="?")
+    cs.add_argument("--ttl-days", type=int, default=90, help="caducidad del caso en días (0 = nunca)")
+    cs.add_argument("--type", default="auto", choices=["auto", "email", "phone", "domain", "ip", "username"])
+    cs.add_argument("--breaches", action="store_true")
+    cs.add_argument("--yes", action="store_true", help="confirmar borrado")
+    wt = sub.add_parser("watch", parents=[common], help="volver a ejecutar un caso y mostrar solo lo que cambió")
+    wt.add_argument("name")
+    wt.add_argument("--every", type=int, default=0, help="repetir cada N minutos (0 = una vez)")
+    wt.add_argument("--breaches", action="store_true")
     ins = sub.add_parser("install", help="instalar Maigret/Sherlock en un venv aislado")
     ins.add_argument("which", nargs="?", choices=["maigret", "sherlock", "all"], default="all")
     ca = sub.add_parser("cache", help="gestionar caché")
@@ -1893,6 +2863,24 @@ def main() -> int:
         if args.cmd == "history":
             show_history(args.n, args.clear)
             return 0
+        if args.cmd == "case":
+            return cmd_case(args)
+        if args.cmd == "watch":
+            return cmd_watch(args)
+        if args.cmd == "exposure":
+            return cmd_exposure(args)
+        if args.cmd == "correlate":
+            tg = list(args.target or [])
+            if args.file:
+                try:
+                    tg += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines()
+                           if ln.strip() and not ln.startswith("#")]
+                except OSError as e:
+                    print(f"{C.RED}No se pudo leer {args.file}: {e}{C.RESET}", file=sys.stderr)
+                    return 2
+            if not tg:
+                parser.error("indica al menos un objetivo o usa -f archivo.txt")
+            return cmd_correlate(args, tg)
         targets: List[str] = [args.target] if args.target else []
         if args.file:
             try:
