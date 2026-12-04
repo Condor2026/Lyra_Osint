@@ -13,7 +13,7 @@
 # Uso:
 #   python lyra_pro.py                      -> menú interactivo
 #   python lyra_pro.py email  a@b.com [--pivot] [--breaches]
-#   python lyra_pro.py phone  +34612345678  [--region ES]
+#   python lyra_pro.py phone  +34612345**8  [--region ES]
 #   python lyra_pro.py domain ejemplo.com   [--fast]
 #   python lyra_pro.py ip     8.8.8.8
 #   python lyra_pro.py user   alguien [--engine lyra|maigret|sherlock|all]
